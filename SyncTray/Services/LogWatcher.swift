@@ -5,338 +5,405 @@ protocol LogWatcherDelegate: AnyObject {
 }
 
 final class LogWatcher {
+    enum DrainOutcome: Equatable {
+        case drained
+        case retry
+        case invalidated
+    }
+
     private var logPath: String
-    /// Profile name for telemetry attribution (set by SyncManager)
-    var profileName: String = ""
-    private var fileHandle: FileHandle?
-    private var source: DispatchSourceFileSystemObject?
-    private var lastReadPosition: UInt64 = 0
-    private var lineBuffer: String = ""  // Buffer for partial lines between reads
-    private var lastKnownInode: UInt64 = 0  // Track file inode to detect file replacement
-
-    // Polling fallback for reliability
-    private var pollTimer: DispatchSourceTimer?
-    private var isActivelySyncing: Bool = false
-    private let pollQueue = DispatchQueue(label: "com.synctray.logwatcher.poll", qos: .utility)
-    private static let heartbeatInterval: TimeInterval = 5.0
-    private static let activePollingInterval: TimeInterval = 2.5
-
+    var profileName = ""
     weak var delegate: LogWatcherDelegate?
 
-    init(logPath: String) {
+    private var generation = UUID()
+    private var reader: LogFileReader?
+    private var observed: LogFileReader.Snapshot?
+    private var source: DispatchSourceFileSystemObject?
+    private var pollTimer: DispatchSourceTimer?
+    private var framer: LogFileReader.Framer?
+    private var cursor: UInt64 = 0
+    private var pendingEOF: UInt64?
+    private var startupSnapshot: LogFileReader.Snapshot?
+    private var abortSnapshot: LogFileReader.Snapshot?
+    private var isDrainingAbort = false
+    private var discardAbortedRecords = false
+    private var hasAppLaunchBoundary = false
+    private var drainScheduled = false
+    private var retryScheduled = false
+    private var isActivelySyncing = false
+
+    private let observeFileEvents: Bool
+    private let recordRead: (UInt64, Int) throws -> Void
+    private let didCancelSource: (Int32) -> Void
+
+    init(
+        logPath: String, observeFileEvents: Bool = true,
+        recordRead: @escaping (UInt64, Int) throws -> Void = { _, _ in },
+        didCancelSource: @escaping (Int32) -> Void = { _ in }
+    ) {
         self.logPath = logPath
+        self.observeFileEvents = observeFileEvents
+        self.recordRead = recordRead
+        self.didCancelSource = didCancelSource
     }
 
     func updateLogPath(_ path: String) {
-        stopWatching()
-        self.logPath = path
+        logPath = path
         startWatching()
     }
 
     func startWatching() {
+        dispatchPrecondition(condition: .onQueue(.main))
         stopWatching()
-        lineBuffer = ""  // Reset buffer on start
-        lastKnownInode = 0  // Reset inode tracking
 
-        // Create log file and directory if they don't exist
         let fileManager = FileManager.default
         if !fileManager.fileExists(atPath: logPath) {
             let directory = (logPath as NSString).deletingLastPathComponent
-            try? fileManager.createDirectory(
-                atPath: directory, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
+            try? fileManager.createDirectory(atPath: directory, withIntermediateDirectories: true,
+                                             attributes: [.posixPermissions: 0o700])
             fileManager.createFile(atPath: logPath, contents: nil)
         }
 
-        guard let handle = FileHandle(forReadingAtPath: logPath) else {
-            print("Failed to open log file: \(logPath)")
-            return
+        let token = generation
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.generation == token else { return }
+            self.scheduleDrain(fromPoll: true)
         }
+        pollTimer = timer
+        schedulePoll()
+        timer.resume()
 
-        fileHandle = handle
-
-        // Seek to end to only watch new content
-        handle.seekToEndOfFile()
-        lastReadPosition = handle.offsetInFile
-
-        // Store initial inode
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: logPath) {
-            lastKnownInode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        // Initial context still arrives synchronously, before SyncManager registers
+        // this watcher. The asynchronous catch-up delivers only later complete rows.
+        do {
+            startupSnapshot = try openReader()
+            deliver(try readStartupContext())
+            scheduleDrain()
+        } catch {
+            recover(reason: "read_error")
         }
-
-        let fd = handle.fileDescriptor
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.extend, .write, .rename, .delete],
-            queue: .main
-        )
-
-        source.setEventHandler { [weak self] in
-            self?.handleFileChange()
-        }
-
-        source.setCancelHandler { [weak self] in
-            self?.fileHandle?.closeFile()
-            self?.fileHandle = nil
-        }
-
-        self.source = source
-        source.resume()
-
-        // Start polling fallback timer
-        startPollTimer()
-
-        // Read recent content for context (last 50 lines)
-        readRecentLines(count: 50)
     }
 
     func stopWatching() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        generation = UUID()
         pollTimer?.cancel()
         pollTimer = nil
-        source?.cancel()
-        source = nil
-        fileHandle?.closeFile()
-        fileHandle = nil
-        lineBuffer = ""  // Clear buffer on stop
+        closeReader()
+        observed = nil
+        startupSnapshot = nil
+        abortSnapshot = nil
+        isDrainingAbort = false
+        discardAbortedRecords = false
+        hasAppLaunchBoundary = false
+        cursor = 0
+        framer = nil
+        drainScheduled = false
+        retryScheduled = false
     }
 
-    /// Reopen the log file after it has been replaced (e.g., by atomic write during truncation)
-    private func reopenFile() {
-        // Cancel current DispatchSource
-        source?.cancel()
-        source = nil
-
-        // Close current file handle
-        fileHandle?.closeFile()
-        fileHandle = nil
-
-        // Reset state
-        lineBuffer = ""
-        lastReadPosition = 0
-        lastKnownInode = 0
-
-        // Reopen file
-        guard let handle = FileHandle(forReadingAtPath: logPath) else {
-            SyncTraySettings.debugLog("LogWatcher: Failed to reopen file: \(logPath)")
-            return
-        }
-        fileHandle = handle
-
-        // Seek to end (only want new content going forward)
-        handle.seekToEndOfFile()
-        lastReadPosition = handle.offsetInFile
-
-        // Store new inode
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: logPath) {
-            lastKnownInode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-        }
-
-        // Create new DispatchSource
-        let fd = handle.fileDescriptor
-        let newSource = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.extend, .write, .rename, .delete],
-            queue: .main
-        )
-
-        newSource.setEventHandler { [weak self] in
-            self?.handleFileChange()
-        }
-
-        newSource.setCancelHandler { [weak self] in
-            self?.fileHandle?.closeFile()
-            self?.fileHandle = nil
-        }
-
-        source = newSource
-        newSource.resume()
-
-        SyncTraySettings.debugLog("LogWatcher: Successfully reopened file with new inode \(lastKnownInode)")
-        TelemetryService.shared.recordLogWatcherRecovery(reason: "file_replaced", profileName: profileName)
-    }
-
-    /// Deliver whatever the log has gained since the last read, right now, instead of waiting
-    /// for the next file event or poll. For a caller about to change how it reads this log's
-    /// lines — an abort finishing — so every line written before that point is handled under
-    /// the old rules first. Main thread only, like the file-event handler it runs.
-    func readPendingLines() {
-        handleFileChange()
-    }
-
-    /// Adjust polling frequency based on sync activity
     func setActivelySyncing(_ active: Bool) {
+        dispatchPrecondition(condition: .onQueue(.main))
         guard isActivelySyncing != active else { return }
         isActivelySyncing = active
+        schedulePoll()
+    }
 
-        // Restart poll timer with new interval
-        if pollTimer != nil {
-            startPollTimer()
+    private func schedulePoll() {
+        let interval = isActivelySyncing ? 2.5 : 5.0
+        pollTimer?.schedule(deadline: .now() + interval, repeating: interval)
+    }
+
+    private func closeReader() {
+        source?.cancel()
+        source = nil
+        reader = nil
+        pendingEOF = nil
+    }
+
+    private func openReader(readReplacementBoundary: Bool = false) throws -> LogFileReader.Snapshot {
+        let reader = try LogFileReader(path: logPath, recordRead: recordRead)
+        let snapshot = try reader.snapshot()
+        if let previous = observed, previous.device == snapshot.device && previous.inode == snapshot.inode {
+            if snapshot.size < previous.size { resetFraming(reader) }
+        } else {
+            if discardAbortedRecords {
+                abortSnapshot = nil
+                hasAppLaunchBoundary = false
+            }
+            let skipsFragment = try readReplacementBoundary && snapshot.size > 0
+                && reader.read(at: snapshot.size - 1, count: 1).first != 10
+            startupSnapshot = nil
+            cursor = snapshot.size
+            framer = reader.makeFramer(skipsFragment: skipsFragment)
+        }
+        observed = snapshot
+        self.reader = reader
+
+        if observeFileEvents {
+            let token = generation
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: reader.descriptor, eventMask: [.write, .extend, .rename, .delete, .revoke], queue: .main
+            )
+            source.setEventHandler { [weak self, weak reader] in
+                guard let self, let reader, self.generation == token, self.reader === reader else { return }
+                self.scheduleDrain()
+            }
+            let descriptor = reader.descriptor
+            let cancelled = didCancelSource
+            // The source retains only its own descriptor owner through cancellation.
+            source.setCancelHandler { [reader] in
+                withExtendedLifetime(reader) { cancelled(descriptor) }
+            }
+            self.source = source
+            source.resume()
+        }
+        return snapshot
+    }
+
+    private func readStartupContext() throws -> [String] {
+        guard let snapshot = startupSnapshot, let reader else { return [] }
+        let length = Int(min(snapshot.size, UInt64(LogFileReader.chunkSize)))
+        guard length > 0 else {
+            startupSnapshot = nil
+            return []
+        }
+        let lower = snapshot.size - UInt64(length)
+        let bytes = try reader.read(at: lower, count: length)
+        var framing = reader.makeFramer(skipsFragment: lower > 0 && bytes.first != 10)
+        let lines = frame(bytes, using: &framing)
+        framer = framing
+        startupSnapshot = nil
+        return Array(lines.suffix(50))
+    }
+
+    private func resetFraming(_ reader: LogFileReader) {
+        startupSnapshot = nil
+        if discardAbortedRecords {
+            abortSnapshot = nil
+            hasAppLaunchBoundary = false
+        }
+        cursor = 0
+        framer = reader.makeFramer(skipsFragment: false)
+        pendingEOF = nil
+    }
+
+    /// Resolves the current file and observes size before any read.
+    private func observe() throws -> LogFileReader.Snapshot {
+        guard let reader, let previous = observed else {
+            return try openReader(readReplacementBoundary: true)
+        }
+        guard reader.stillAtPath(logPath, snapshot: previous) else {
+            closeReader()
+            let replacement = try openReader(readReplacementBoundary: true)
+            TelemetryService.shared.recordLogWatcherRecovery(reason: "file_replaced", profileName: profileName)
+            return replacement
+        }
+        let snapshot = try reader.snapshot()
+        if snapshot.size < previous.size { resetFraming(reader) }
+        observed = snapshot
+        return snapshot
+    }
+
+    private func recover(reason: String) {
+        closeReader()
+        guard !retryScheduled else { return }
+        retryScheduled = true
+        TelemetryService.shared.recordLogWatcherRecovery(reason: reason, profileName: profileName)
+        let token = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.generation == token else { return }
+            self.retryScheduled = false
+            self.scheduleDrain()
         }
     }
 
-    // MARK: - Polling Fallback
-
-    private func startPollTimer() {
-        pollTimer?.cancel()
-
-        let timer = DispatchSource.makeTimerSource(queue: pollQueue)
-        let interval = isActivelySyncing ? Self.activePollingInterval : Self.heartbeatInterval
-        timer.schedule(deadline: .now() + interval, repeating: interval)
-
-        timer.setEventHandler { [weak self] in
-            self?.pollForChanges()
+    private func scheduleDrain(fromPoll: Bool = false) {
+        guard !drainScheduled, !retryScheduled, !isDrainingAbort else { return }
+        drainScheduled = true
+        let token = generation
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.generation == token else { return }
+            self.drainScheduled = false
+            // A synchronous abort drain may have entered recovery since scheduling this turn.
+            guard !self.retryScheduled, !self.isDrainingAbort else { return }
+            self.readTurn(token: token, fromPoll: fromPoll)
         }
-
-        pollTimer = timer
-        timer.resume()
     }
 
-    private func pollForChanges() {
+    private func readTurn(token: UUID, fromPoll: Bool) {
         do {
-            let attributes = try FileManager.default.attributesOfItem(atPath: logPath)
-            let currentSize = attributes[.size] as? UInt64 ?? 0
-            let currentInode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-
-            // Detect file replacement (inode changed) - atomic writes create new files
-            if lastKnownInode != 0 && currentInode != lastKnownInode {
-                SyncTraySettings.debugLog("LogWatcher: Polling detected file replacement (inode changed from \(lastKnownInode) to \(currentInode))")
-                DispatchQueue.main.async { [weak self] in
-                    self?.reopenFile()
-                }
+            let snapshot = try observe()
+            if discardAbortedRecords {
+                try discardAbortBoundary(in: snapshot)
+                if cursor < snapshot.size { scheduleDrain() }
                 return
             }
-
-            if currentSize > lastReadPosition {
-                // Missed content - read it
-                let missedBytes = currentSize - lastReadPosition
-                SyncTraySettings.debugLog("LogWatcher: Polling detected \(missedBytes) missed bytes")
-                let name = self.profileName
-                DispatchQueue.main.async { [weak self] in
-                    self?.handleFileChange()
-                    TelemetryService.shared.recordLogWatcherRecovery(
-                        reason: "missed_bytes",
-                        profileName: name,
-                        missedBytes: missedBytes
-                    )
-                }
-            }
-        } catch {
-            // File may have been deleted - trigger recovery
-            SyncTraySettings.debugLog("LogWatcher: Polling error - \(error.localizedDescription)")
-            let name = self.profileName
-            DispatchQueue.main.async { [weak self] in
-                self?.stopWatching()
-                TelemetryService.shared.recordLogWatcherRecovery(reason: "polling_error", profileName: name)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                    self?.startWatching()
-                }
-            }
-        }
-    }
-
-    private func handleFileChange() {
-        guard let handle = fileHandle else { return }
-
-        // Check if file was truncated, rotated, or replaced
-        do {
-            let attributes = try FileManager.default.attributesOfItem(atPath: logPath)
-            let fileSize = attributes[.size] as? UInt64 ?? 0
-            let currentInode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-
-            // Detect file replacement (inode changed) - atomic writes create new files
-            if lastKnownInode != 0 && currentInode != lastKnownInode {
-                SyncTraySettings.debugLog("LogWatcher: File replaced (inode changed from \(lastKnownInode) to \(currentInode)), reopening")
-                reopenFile()
+            if startupSnapshot != nil {
+                // The manager is registered now. Recover only framing, never deliver
+                // historical complete records as live events.
+                _ = try readStartupContext()
+                scheduleDrain()
                 return
             }
-            lastKnownInode = currentInode
-
-            if fileSize < lastReadPosition {
-                // File was truncated, restart from beginning
-                handle.seek(toFileOffset: 0)
-                lastReadPosition = 0
-                lineBuffer = ""  // Clear buffer on truncation
+            if fromPoll && pendingEOF == nil && cursor < snapshot.size {
+                TelemetryService.shared.recordLogWatcherRecovery(
+                    reason: "missed_bytes", profileName: profileName, missedBytes: snapshot.size - cursor
+                )
             }
+            let end = pendingEOF ?? snapshot.size
+            pendingEOF = end
+            try readBatch(to: end)
+            guard generation == token else { return }
+            if cursor >= end { pendingEOF = nil }
+            if cursor < snapshot.size { scheduleDrain() }
         } catch {
-            // File might have been deleted, try to reopen
-            stopWatching()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                self?.startWatching()
+            recover(reason: fromPoll ? "polling_error" : "read_error")
+        }
+    }
+
+    /// Drain a fixed EOF synchronously while SyncManager owns the abort.
+    /// An I/O failure keeps ordinary delivery blocked until the boundary is resolved.
+    @discardableResult
+    func readPendingLines() -> DrainOutcome {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard pollTimer != nil else { return .invalidated }
+        isDrainingAbort = true
+        let token = generation
+        do {
+            let snapshot = try observe()
+            if discardAbortedRecords { try discardAbortBoundary(in: snapshot) }
+            let boundary = abortSnapshot ?? snapshot
+            abortSnapshot = boundary
+            if snapshot.device != boundary.device || snapshot.inode != boundary.inode || snapshot.size < boundary.size {
+                // The old snapshot can no longer be drained. Seek past the current
+                // contents so they cannot later be delivered under a new run.
+                if let reader { try skipContents(through: snapshot.size, reader: reader) }
+                SyncTraySettings.debugLog("Abort log drain invalidated for \(profileName)")
+                endAbortDrain()
+                return .invalidated
             }
-            return
-        }
-
-        handle.seek(toFileOffset: lastReadPosition)
-        let newData = handle.readDataToEndOfFile()
-        lastReadPosition = handle.offsetInFile
-
-        guard !newData.isEmpty,
-              let content = String(data: newData, encoding: .utf8) else {
-            return
-        }
-
-        // Prepend any buffered partial line from previous read
-        let fullContent = lineBuffer + content
-
-        // Split into lines
-        var lines = fullContent.components(separatedBy: "\n")
-
-        // If content doesn't end with newline, last element is partial - buffer it
-        if !content.hasSuffix("\n") && !lines.isEmpty {
-            lineBuffer = lines.removeLast()
-        } else {
-            lineBuffer = ""
-        }
-
-        // Process complete lines only
-        let completeLines = lines
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-
-        if !completeLines.isEmpty {
-            delegate?.logWatcher(self, didReceiveNewLines: completeLines)
+            _ = try readStartupContext()
+            while generation == token && cursor < boundary.size {
+                try readBatch(to: boundary.size)
+            }
+            guard generation == token else { return .invalidated }
+            endAbortDrain()
+            return .drained
+        } catch {
+            closeReader()
+            TelemetryService.shared.recordLogWatcherRecovery(reason: "read_error", profileName: profileName)
+            return .retry
         }
     }
 
-    private func readRecentLines(count: Int) {
-        guard let handle = fileHandle else { return }
-
-        // Only read the last 64KB max to avoid memory issues with large logs
-        let maxBytes: UInt64 = 64 * 1024
-        let fileSize = handle.seekToEndOfFile()
-
-        if fileSize > maxBytes {
-            handle.seek(toFileOffset: fileSize - maxBytes)
-        } else {
-            handle.seek(toFileOffset: 0)
+    /// Resume ordinary polling after abort recovery times out or is cancelled.
+    /// The first readable snapshot must resolve the old boundary before delivery.
+    func deferAbortDrain() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard pollTimer != nil else { return }
+        if !isDrainingAbort && !discardAbortedRecords {
+            abortSnapshot = try? observe()
         }
+        isDrainingAbort = false
+        discardAbortedRecords = true
+        recover(reason: "read_error")
+    }
 
-        let data = handle.readDataToEndOfFile()
-        lastReadPosition = handle.offsetInFile
-        lineBuffer = ""  // Clear buffer when reading recent lines
-
-        guard let content = String(data: data, encoding: .utf8) else { return }
-
-        // For recent lines, we want complete lines only
-        // Split and take only lines that end with newline (all but potentially last)
-        var allLines = content.components(separatedBy: "\n")
-
-        // If content doesn't end with newline, last line is partial - discard it
-        if !content.hasSuffix("\n") && !allLines.isEmpty {
-            allLines.removeLast()
+    /// Establish the boundary immediately before an app-driven writer starts.
+    /// An empty file gives a writer recreating the log an inode the watcher can recognize.
+    func captureAppLaunchBoundary() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard discardAbortedRecords else { return }
+        var info = stat()
+        if fstatat(AT_FDCWD, logPath, &info, 0) != 0 && errno == ENOENT {
+            let directory = (logPath as NSString).deletingLastPathComponent
+            try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            let fd = open(logPath, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o600))
+            if fd >= 0 { close(fd) }
         }
-
-        let cleanLines = allLines
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-
-        let recentLines = Array(cleanLines.suffix(count))
-        if !recentLines.isEmpty {
-            delegate?.logWatcher(self, didReceiveNewLines: recentLines)
+        guard fstatat(AT_FDCWD, logPath, &info, 0) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            return
+        }
+        let snapshot = LogFileReader.Snapshot(size: UInt64(info.st_size), device: info.st_dev, inode: info.st_ino)
+        closeReader()
+        // Observe from the new boundary even when the previous inode has been replaced.
+        // Ordinary recovery applies the boundary before it emits any rows.
+        // A later launch can finish before recovery. Keep the first launch's
+        // cutoff unless an observed replacement or shrink invalidates it.
+        let preservesEarlierLaunch = hasAppLaunchBoundary && observed.map {
+            $0.device == snapshot.device && $0.inode == snapshot.inode && $0.size <= snapshot.size
+        } == true
+        observed = snapshot
+        if !preservesEarlierLaunch {
+            abortSnapshot = snapshot
+            hasAppLaunchBoundary = true
         }
     }
+
+    private func discardAbortBoundary(in snapshot: LogFileReader.Snapshot) throws {
+        guard let reader else { throw CocoaError(.fileReadUnknown) }
+        if let boundary = abortSnapshot,
+           boundary.device == snapshot.device, boundary.inode == snapshot.inode,
+           boundary.size <= snapshot.size {
+            // On the same file, preserve records appended after the captured EOF.
+            try skipContents(through: boundary.size, reader: reader)
+        } else {
+            // A missing or invalid cutoff leaves this snapshot's history ambiguous.
+            try skipContents(through: snapshot.size, reader: reader)
+        }
+        abortSnapshot = nil
+        discardAbortedRecords = false
+        hasAppLaunchBoundary = false
+    }
+
+    private func skipContents(through offset: UInt64, reader: LogFileReader) throws {
+        let skipsFragment = try offset > 0 && reader.read(at: offset - 1, count: 1).first != 10
+        cursor = offset
+        startupSnapshot = nil
+        framer = reader.makeFramer(skipsFragment: skipsFragment)
+    }
+
+    private func endAbortDrain() {
+        abortSnapshot = nil
+        pendingEOF = nil
+        isDrainingAbort = false
+        scheduleDrain()
+    }
+
+    private func readBatch(to end: UInt64) throws {
+        guard cursor < end, let reader, var framing = framer else { return }
+        let count = Int(min(end - cursor, UInt64(LogFileReader.chunkSize)))
+        let bytes = try reader.read(at: cursor, count: count)
+        cursor += UInt64(count)
+        framer = nil
+        let lines = frame(bytes, using: &framing)
+        framer = framing
+        deliver(lines)
+    }
+
+    private func frame(_ data: Data, using framing: inout LogFileReader.Framer) -> [String] {
+        var lines: [String] = []
+        framing.consume(data) { line in
+            let withoutCR = line.last == "\r" ? String(line.dropLast()) : line
+            let trimmed = withoutCR.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty { lines.append(trimmed) }
+        }
+        return lines
+    }
+
+    private func deliver(_ lines: [String]) {
+        if !lines.isEmpty { delegate?.logWatcher(self, didReceiveNewLines: lines) }
+    }
+
+    #if DEBUG
+    var readOffset: UInt64 { cursor }
+    #endif
 
     deinit {
-        stopWatching()
+        pollTimer?.cancel()
+        source?.cancel()
     }
 }
