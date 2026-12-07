@@ -17,7 +17,7 @@ struct RcloneLogEntry: Codable {
     }
 }
 
-struct RcloneStats: Codable {
+struct RcloneStats: Codable, Sendable {
     let bytes: Int?
     let checks: Int?
     let deletedDirs: Int?
@@ -46,7 +46,7 @@ struct RcloneStats: Codable {
 }
 
 /// Per-file transfer progress information from rclone stats
-struct TransferringFile: Codable, Identifiable, Equatable {
+struct TransferringFile: Codable, Identifiable, Equatable, Sendable {
     let name: String
     let size: Int64?
     let bytes: Int64?
@@ -141,6 +141,10 @@ extension RcloneLogEntry {
     }
 
     var fileChange: FileChange? {
+        fileChange(cleanMessage: stripANSICodes(msg), timestamp: date ?? Date())
+    }
+
+    func fileChange(cleanMessage: String, timestamp: Date) -> FileChange? {
         // An error line is never a change, even when it names the file and its text contains
         // an action word. rclone logs a failed operation at ERROR with the file as `object` —
         // "Failed to copy: …" (operations/copy.go), "Couldn't delete: …" (operations.go),
@@ -150,14 +154,11 @@ extension RcloneLogEntry {
         // or the `Sync error` telemetry. rclone logs successful changes at INFO.
         guard !isErrorLevel else { return nil }
 
-        // Strip ANSI codes from msg before parsing
-        let cleanMsg = stripANSICodes(msg)
-
         // First, try with the object field (standard rclone format)
         if let objectPath = object, !objectPath.isEmpty {
-            if let operation = parseOperation(from: cleanMsg) {
+            if let operation = parseOperation(from: cleanMessage) {
                 return FileChange(
-                    timestamp: date ?? Date(),
+                    timestamp: timestamp,
                     path: objectPath,
                     operation: operation
                 )
@@ -165,7 +166,7 @@ extension RcloneLogEntry {
         }
 
         // Fall back to parsing bisync-style messages
-        return parseBisyncFileChange(from: cleanMsg)
+        return parseBisyncFileChange(from: cleanMessage, timestamp: timestamp)
     }
 
     private func stripANSICodes(_ text: String) -> String {
@@ -179,7 +180,7 @@ extension RcloneLogEntry {
     /// Parse bisync-style messages like:
     /// - "- Path1    File was deleted          - KAIJU/file.mp4"
     /// - "- Path2    File is new               - folder/newfile.txt"
-    private func parseBisyncFileChange(from message: String) -> FileChange? {
+    private func parseBisyncFileChange(from message: String, timestamp: Date) -> FileChange? {
         let pattern = #"- Path[12]\s+(.+?)\s+-\s+(.+)$"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: message, range: NSRange(message.startIndex..., in: message)),
@@ -193,13 +194,13 @@ extension RcloneLogEntry {
             .trimmingCharacters(in: .whitespaces)
             .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
 
-        let operation: FileChange.Operation?
+        let operation: FileChange.Operation
         if opText.contains("deleted") { operation = .deleted }
         else if opText.contains("new") { operation = .copied }
         else if opText.contains("changed") || opText.contains("newer") || opText.contains("older") { operation = .updated }
         else { return nil }
 
-        return FileChange(timestamp: date ?? Date(), path: filePath, operation: operation!)
+        return FileChange(timestamp: timestamp, path: filePath, operation: operation)
     }
 
     private func parseOperation(from message: String) -> FileChange.Operation? {

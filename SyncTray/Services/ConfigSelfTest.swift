@@ -197,6 +197,12 @@ enum ConfigSelfTest {
             testDuplicateProfileStartup,
             testDetailLogSnapshotInvalidation,
             testBoundedChangeRetention,
+            testMenuWindowAttachment,
+            testWatcherAbortTakeover,
+            testWatcherReadEpoch,
+            testWatcherPartialInvalidation,
+            testWatcherShrinkRegrowth,
+            testWatcherRotationGap,
             testBoundedLogWatcher,
             testLogWatcherRecovery,
             testLogWatcherAbortDrain,
@@ -10839,14 +10845,443 @@ enum ConfigSelfTest {
         return report(name, slug, failure == nil, failure ?? "")
     }
 
-    private final class WatcherProbe: LogWatcherDelegate {
-        var batches: [[String]] = []
-        var onBatch: (([String]) -> Void)?
-        var lines: [String] { batches.flatMap { $0 } }
+    private static func testMenuWindowAttachment() -> Bool {
+        let name = "AC-LM13", slug = "menu-window-attachment"
+        let recent = RecentChangesStore(
+            now: { DispatchTime(uptimeNanoseconds: 1_000_000_000) },
+            schedule: { _, _ in DispatchWorkItem {} }
+        )
+        let first = FileChange(timestamp: Date(), path: "first", operation: .copied)
+        recent.accept(first)
+        var attachment = MenuWindowAttachment()
+        let old = attachment.begin()
+        attachment.invalidate()
+        attachment.ifCurrent(old) { recent.setPresented(true) }
+        guard recent.snapshot.isEmpty else {
+            return report(name, slug, false, "(deferred read reopened a dismantled menu)")
+        }
 
-        func logWatcher(_ watcher: LogWatcher, didReceiveNewLines lines: [String]) {
-            batches.append(lines)
-            onBatch?(lines)
+        // Both generations can refer to the same hosting window.
+        let remounted = attachment.begin()
+        attachment.ifCurrent(old) { recent.setPresented(true) }
+        guard recent.snapshot.isEmpty else {
+            return report(name, slug, false, "(stale open interfered with rapid remount)")
+        }
+        attachment.ifCurrent(remounted) { recent.setPresented(true) }
+        guard recent.snapshot == [first] else {
+            return report(name, slug, false, "(current attachment did not open the menu)")
+        }
+        attachment.ifCurrent(old) { recent.setPresented(false) }
+        let second = FileChange(timestamp: Date(), path: "second", operation: .copied)
+        recent.accept(second)
+        recent.setPresented(true)
+        guard recent.snapshot == [first] else {
+            return report(name, slug, false, "(stale close reset the current presentation)")
+        }
+        return report(name, slug, true)
+    }
+
+    private final class WatcherProbe: LogWatcherDelegate {
+        private(set) var records: [LogWatcher.Record] = []
+        var onRecord: ((LogWatcher.Record) -> Void)?
+        var lines: [String] { records.map(\.line) }
+
+        func logWatcher(_ watcher: LogWatcher, didReceive record: LogWatcher.Record) {
+            records.append(record)
+            onRecord?(record)
+        }
+    }
+
+    private static func testWatcherAbortTakeover() -> Bool {
+        let name = "AC-LM14", slug = "watcher-abort-takeover"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let marker = "2026-12-02 12:00:00 - "
+        let expected = (0..<1000).map { marker + "row-\($0)" + String(repeating: "x", count: 48) }
+        let original = Data((expected.joined(separator: "\n") + "\n").utf8)
+        let late = Data((marker + "after boundary\n").utf8)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for phase in ["in-flight", "ready", "partial"] {
+                let file = directory.appendingPathComponent(phase + ".log")
+                try Data().write(to: file)
+                let readStarted = DispatchSemaphore(value: 0)
+                let allowRead = DispatchSemaphore(value: 0)
+                let reads = WatcherTestState(0)
+                let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { _, _ in
+                    let first = reads.withValue { count in
+                        count += 1
+                        return count == 1
+                    }
+                    if first, phase == "in-flight" {
+                        readStarted.signal()
+                        guard allowRead.wait(timeout: .now() + 5) == .success else {
+                            throw CocoaError(.fileReadUnknown)
+                        }
+                    }
+                }, observeFramedRecords: true)
+                let probe = WatcherProbe()
+                var heldDeliveries: [@MainActor () -> Void] = []
+                watcher.delegate = probe
+                watcher.holdDeliveryForTest = { heldDeliveries.append($0) }
+                watcher.startWatching()
+                _ = watcher.readOffset
+                defer { watcher.stopWatching() }
+                let writer = try FileHandle(forWritingTo: file)
+                defer { try? writer.close() }
+                try writer.write(contentsOf: original)
+                watcher.requestDrainForTest()
+                if phase == "in-flight" {
+                    guard readStarted.wait(timeout: .now() + 5) == .success else {
+                        return report(name, slug, false, "(read never entered its utility-queue gate)")
+                    }
+                    watcher.beforeAbortJoinForTest = { allowRead.signal() }
+                } else {
+                    guard waitForLogFixture({ heldDeliveries.count == 1 }), reads.snapshot == 1,
+                          probe.lines.isEmpty else {
+                        return report(name, slug, false, "(ready wake applied events or staged multiple batches)")
+                    }
+                    if phase == "ready" {
+                        let otherFile = directory.appendingPathComponent("independent.log")
+                        try Data().write(to: otherFile)
+                        let other = LogWatcher(logPath: otherFile.path, observeFileEvents: false, observeFramedRecords: true)
+                        let otherProbe = WatcherProbe()
+                        other.delegate = otherProbe
+                        other.startWatching()
+                        defer { other.stopWatching() }
+                        try Data("independent profile\n".utf8).write(to: otherFile)
+                        other.requestDrainForTest()
+                        guard waitForLogFixture({ otherProbe.lines == ["independent profile"] }),
+                              heldDeliveries.count == 1, reads.snapshot == 1, probe.records.isEmpty else {
+                            return report(name, slug, false, "(a held batch blocked a second watcher)")
+                        }
+                    }
+                    if phase == "partial" {
+                        heldDeliveries.removeFirst()()
+                        guard probe.records.count == 128, waitForLogFixture({ heldDeliveries.count == 1 }),
+                              reads.snapshot == 1 else {
+                            return report(name, slug, false, "(ordinary turn did not yield after 128 events)")
+                        }
+                    }
+                }
+
+                var appended = false
+                var appendError: Error?
+                probe.onRecord = { _ in
+                    guard !appended else { return }
+                    appended = true
+                    do { try writer.write(contentsOf: late) } catch { appendError = error }
+                }
+                guard watcher.readPendingLines() == .drained, appended, appendError == nil,
+                      watcher.readOffset == UInt64(original.count), probe.lines == expected else {
+                    return report(name, slug, false, "(\(phase) abort lost, repeated, or crossed its fixed EOF)")
+                }
+                probe.onRecord = nil
+                guard waitForLogFixture({
+                    while !heldDeliveries.isEmpty { heldDeliveries.removeFirst()() }
+                    return probe.records.count == expected.count + 1
+                }), probe.lines == expected + [marker + "after boundary"] else {
+                    return report(name, slug, false, "(\(phase) stale wake repeated a batch or lost the appended event)")
+                }
+                print("\(name) \(phase) applied \(expected.count) events through fixed EOF \(original.count) and then one ordinary event")
+            }
+            return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testWatcherReadEpoch() -> Bool {
+        let name = "AC-LM15", slug = "watcher-read-epoch"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("epoch.log")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let started = DispatchSemaphore(value: 0)
+        let proceed = DispatchSemaphore(value: 0)
+        let firstRead = WatcherTestState(true)
+        let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { _, _ in
+            guard firstRead.withValue({ first in
+                defer { first = false }
+                return first
+            }) else { return }
+            started.signal()
+            guard proceed.wait(timeout: .now() + 5) == .success else { throw CocoaError(.fileReadUnknown) }
+        }, observeFramedRecords: true)
+        let probe = WatcherProbe()
+        var held: [@MainActor () -> Void] = []
+        let history = Data("replacement history\n".utf8)
+        func append(_ text: String) throws {
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.seekToEnd()
+            try writer.write(contentsOf: Data(text.utf8))
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data().write(to: file)
+            watcher.delegate = probe
+            watcher.holdDeliveryForTest = { held.append($0) }
+            watcher.startWatching()
+            _ = watcher.readOffset
+            defer { watcher.stopWatching() }
+            try append("old in-flight record\n")
+            watcher.requestDrainForTest()
+            guard started.wait(timeout: .now() + 5) == .success else {
+                return report(name, slug, false, "(ordinary reader did not enter its read gate)")
+            }
+            do {
+                defer { proceed.signal() }
+                try FileManager.default.moveItem(at: file, to: directory.appendingPathComponent("old.log"))
+                try history.write(to: file)
+            }
+            guard waitForLogFixture({ watcher.readOffset == UInt64(history.count) }), held.isEmpty else {
+                return report(name, slug, false, "(obsolete read staged results after path replacement)")
+            }
+            try append("old generation ready\n")
+            watcher.requestDrainForTest()
+            guard waitForLogFixture({ held.count == 1 }) else {
+                return report(name, slug, false, "(replacement reader did not stage a live record)")
+            }
+            let retiredRead = held.removeFirst()
+            let retired = directory.appendingPathComponent("retired.log")
+            var replacementError: Error?
+            watcher.beforeReadyClaimForTest = {
+                do {
+                    try FileManager.default.moveItem(at: file, to: retired)
+                    try Data().write(to: file)
+                    watcher.requestDrainForTest()
+                    _ = watcher.readOffset
+                } catch { replacementError = error }
+            }
+            retiredRead()
+            watcher.beforeReadyClaimForTest = nil
+            guard replacementError == nil, probe.lines.isEmpty else {
+                return report(name, slug, false, "(a staged wake applied a result from the retired reader)")
+            }
+            try append("ready before restart\n")
+            watcher.requestDrainForTest()
+            guard waitForLogFixture({ held.count == 1 }) else {
+                return report(name, slug, false, "(retiring a ready batch blocked its replacement)")
+            }
+            let oldWake = held.removeFirst()
+            watcher.stopWatching()
+            try Data().write(to: file, options: .atomic)
+            watcher.startWatching()
+            _ = watcher.readOffset
+            try append("new generation\n")
+            watcher.requestDrainForTest()
+            guard waitForLogFixture({ held.count == 1 }) else {
+                return report(name, slug, false, "(restart did not stage a live record)")
+            }
+            oldWake()
+            guard probe.lines.isEmpty else {
+                return report(name, slug, false, "(stale wake applied a record after restart)")
+            }
+            held.removeFirst()()
+            return report(name, slug, probe.lines == ["new generation"])
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testWatcherPartialInvalidation() -> Bool {
+        let name = "AC-LM16", slug = "watcher-partial-invalidation"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("partial.log")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, observeFramedRecords: true)
+        defer { watcher.stopWatching() }
+        let probe = WatcherProbe()
+        let copy = #"{"level":"info","msg":"Copied (new)","object":"old.txt","time":"2026-12-02T12:00:00Z"}"#
+        let freshCopy = copy.replacingOccurrences(of: "old.txt", with: "fresh.txt")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data().write(to: file)
+            watcher.delegate = probe
+            watcher.startWatching()
+            _ = watcher.readOffset
+            var replacementError: Error?
+            probe.onRecord = { record in
+                guard record.line == copy, probe.records.count == 1 else { return }
+                do {
+                    try FileManager.default.moveItem(at: file, to: directory.appendingPathComponent("retired.log"))
+                    try Data().write(to: file)
+                    watcher.requestDrainForTest()
+                    _ = watcher.readOffset
+                    let writer = try FileHandle(forWritingTo: file)
+                    defer { try? writer.close() }
+                    try writer.write(contentsOf: Data((freshCopy + "\n2026-12-02 12:02:00 - Bisync completed successfully\n").utf8))
+                    watcher.requestDrainForTest()
+                } catch { replacementError = error }
+            }
+            let obsolete = copy + "\n" + copy + "\n2026-12-02 12:01:00 - Bisync failed with exit code 1\n"
+            try Data(obsolete.utf8).write(to: file)
+            watcher.requestDrainForTest()
+            guard waitForLogFixture({ probe.records.count >= 3 }), replacementError == nil,
+                  probe.lines == [copy, freshCopy, "2026-12-02 12:02:00 - Bisync completed successfully"],
+                  case .fileChange(let old)? = probe.records[0].event?.type, old.path == "old.txt",
+                  case .fileChange(let fresh)? = probe.records[1].event?.type, fresh.path == "fresh.txt",
+                  case .syncCompleted? = probe.records[2].event?.type else {
+                return report(name, slug, false, "(obsolete file/count or terminal event survived in-turn replacement)")
+            }
+            return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testWatcherShrinkRegrowth() -> Bool {
+        let name = "AC-LM17", slug = "watcher-observed-shrink-regrowth"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("regrow.log")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let prefix = Data("old partial".utf8)
+        let chunk = LogFileReader.chunkSize
+        let newBytes = Data(("fresh at byte zero\n" + String(repeating: "x", count: chunk * 3)).utf8)
+        let didTruncate = WatcherTestState(false)
+        let regrowth = WatcherTestState(false)
+        let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { offset, count in
+            guard offset == UInt64(prefix.count), count == chunk else { return }
+            guard didTruncate.withValue({ value in
+                defer { value = true }
+                return !value
+            }) else { return }
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.truncate(atOffset: offset + UInt64(count))
+        }, observeFramedRecords: true, didObservePostReadShrink: {
+            do {
+                try newBytes.write(to: file)
+                regrowth.withValue { $0 = true }
+            } catch {
+                NSLog("Could not regrow fixture: %@", String(describing: error))
+            }
+        })
+        defer { watcher.stopWatching() }
+        let probe = WatcherProbe()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data().write(to: file)
+            watcher.delegate = probe
+            watcher.startWatching()
+            try prefix.write(to: file)
+            watcher.requestDrainForTest()
+            guard waitForLogFixture({ watcher.readOffset == UInt64(prefix.count) }) else {
+                return report(name, slug, false, "(partial framing fixture did not commit)")
+            }
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.seekToEnd()
+            try writer.write(contentsOf: Data(("-obsolete\n" + String(repeating: "o", count: chunk * 2)).utf8))
+            watcher.requestDrainForTest()
+            guard waitForLogFixture({ watcher.readOffset == UInt64(newBytes.count) }),
+                  didTruncate.snapshot, regrowth.snapshot, probe.lines == ["fresh at byte zero"] else {
+                return report(name, slug, false, "(an observed shrink lost the start of the regrown file or kept its old fragment)")
+            }
+            return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testWatcherRotationGap() -> Bool {
+        let name = "AC-LM18", slug = "watcher-rotation-gap"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let change = #"{"level":"info","msg":"Copied (new)","object":"pending.txt","time":"2026-12-02T12:00:00Z"}"#
+        let terminal = "2026-12-02 12:01:00 - Bisync failed with exit code 1"
+        let fresh = change.replacingOccurrences(of: "pending.txt", with: "fresh.txt")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for mode in ["same inode", "replacement", "boundary retry", "abort"] {
+                let file = directory.appendingPathComponent(mode + ".log")
+                let moved = file.appendingPathExtension("rotated")
+                try Data().write(to: file)
+                let boundaryAttempts = WatcherTestState(0)
+                let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { _, count in
+                    guard mode == "boundary retry", count == 1 else { return }
+                    let attempts = boundaryAttempts.withValue {
+                        $0 += 1
+                        return $0
+                    }
+                    if attempts == 1 { throw CocoaError(.fileReadUnknown) }
+                }, observeFramedRecords: true)
+                defer { watcher.stopWatching() }
+                let probe = WatcherProbe()
+                var wakes: [@MainActor () -> Void] = []
+                watcher.delegate = probe
+                watcher.holdDeliveryForTest = { wakes.append($0) }
+                watcher.startWatching()
+                _ = watcher.readOffset
+                try Data((change + "\n" + terminal + "\n").utf8).write(to: file)
+                watcher.requestDrainForTest()
+                guard waitForLogFixture({ wakes.count == 1 }) else {
+                    return report(name, slug, false, "(\(mode) did not stage its batch)")
+                }
+                var renameError: Error?
+                func enterGap() {
+                    do {
+                        try FileManager.default.moveItem(at: file, to: moved)
+                        watcher.requestDrainForTest()
+                        _ = watcher.readOffset
+                    } catch { renameError = error }
+                }
+                if mode == "same inode" {
+                    probe.onRecord = { _ in
+                        probe.onRecord = nil
+                        enterGap()
+                    }
+                } else {
+                    enterGap()
+                }
+                wakes.removeFirst()()
+                let duringGap = mode == "same inode" ? [change] : []
+                guard renameError == nil, probe.lines == duringGap, watcher.readOffset == 0 else {
+                    return report(name, slug, false, "(\(mode) published during the missing-path interval)")
+                }
+                if mode == "abort" {
+                    guard watcher.readPendingLines() == .retry, probe.lines.isEmpty else {
+                        return report(name, slug, false, "(abort delivered while the log path was absent)")
+                    }
+                }
+                let replaced = mode == "replacement" || mode == "boundary retry"
+                if replaced {
+                    let history = mode == "boundary retry" ? Data((terminal + "\n").utf8) : Data()
+                    try history.write(to: file)
+                } else {
+                    try FileManager.default.moveItem(at: moved, to: file)
+                }
+                if mode == "abort" {
+                    guard watcher.readPendingLines() == .drained, probe.lines == [change, terminal] else {
+                        return report(name, slug, false, "(abort did not take the recovered batch exactly once)")
+                    }
+                } else {
+                    guard waitForLogFixture({
+                        while !wakes.isEmpty { wakes.removeFirst()() }
+                        return !watcher.hasPendingBatchForTest
+                    }), probe.lines == (mode == "same inode" ? [change, terminal] : []) else {
+                        return report(name, slug, false, "(\(mode) recovery lost or replayed staged events)")
+                    }
+                    if mode == "boundary retry", boundaryAttempts.snapshot != 2 {
+                        return report(name, slug, false, "(replacement boundary was not retried exactly once)")
+                    }
+                }
+                let writer = try FileHandle(forWritingTo: file)
+                defer { try? writer.close() }
+                try writer.seekToEnd()
+                try writer.write(contentsOf: Data((fresh + "\n").utf8))
+                watcher.requestDrainForTest()
+                let expected = replaced ? [fresh] : [change, terminal, fresh]
+                guard waitForLogFixture({
+                    while !wakes.isEmpty { wakes.removeFirst()() }
+                    return probe.lines == expected
+                }) else {
+                    return report(name, slug, false, "(\(mode) failed to catch up after rotation)")
+                }
+            }
+            return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
         }
     }
 
@@ -10855,11 +11290,11 @@ enum ConfigSelfTest {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let file = directory.appendingPathComponent("watch.log")
         let probe = WatcherProbe()
-        var requests: [(offset: UInt64, length: Int)] = []
-        var cancellations: [Int32] = []
+        let requests = WatcherTestState([(offset: UInt64, length: Int)]())
+        let cancellations = WatcherTestState([Int32]())
         let chunk = LogFileReader.chunkSize
-        let watcher = LogWatcher(logPath: file.path, recordRead: { requests.append(($0, $1)) },
-                                 didCancelSource: { cancellations.append($0) })
+        let watcher = LogWatcher(logPath: file.path, recordRead: { offset, length in requests.withValue { $0.append((offset, length)) } },
+                                 didCancelSource: { descriptor in cancellations.withValue { $0.append(descriptor) } }, observeFramedRecords: true)
         defer {
             watcher.stopWatching()
             try? FileManager.default.removeItem(at: directory)
@@ -10879,8 +11314,8 @@ enum ConfigSelfTest {
             try Data(history.utf8).write(to: file)
             watcher.delegate = probe
             watcher.startWatching()
-            guard probe.lines == (16...65).map({ "old-\($0)" }),
-                  requests.count == 1, requests[0].length == chunk,
+            guard waitForLogFixture({ probe.lines == (16...65).map({ "old-\($0)" }) }),
+                  requests.snapshot.count == 1, requests.snapshot[0].length == chunk,
                   watcher.readOffset == UInt64(history.utf8.count) else {
                 return report(name, slug, false, "(fixed startup window, complete rows, or cursor)")
             }
@@ -10897,21 +11332,21 @@ enum ConfigSelfTest {
             payload.append(Data((exact + "\n" + exact + "x\n" + deletion + "\nlast").utf8))
             let eof = UInt64(history.utf8.count + payload.count)
             var readsAtYield: Int?
-            probe.onBatch = { lines in
-                if lines.contains("left-right") {
-                    DispatchQueue.main.async { readsAtYield = requests.count }
+            probe.onRecord = { record in
+                if record.line == "left-right" {
+                    readsAtYield = requests.snapshot.count
                 }
             }
             try append(payload)
             guard waitForLogFixture({ watcher.readOffset == eof && probe.lines.last == deletion }),
-                  readsAtYield == 2, requests.allSatisfy({ $0.length <= chunk }),
+                  readsAtYield == 2, requests.snapshot.allSatisfy({ $0.length <= chunk }),
                   Array(probe.lines.dropFirst(50)) == ["left-right", copy, exact, deletion] else {
                 return report(name, slug, false, "(ordinary yield, UTF-8 split, framing, order, or backlog EOF)")
             }
 
-            let parser = LogParser()
-            guard case .fileChange(let copied)? = parser.parse(line: probe.lines[51])?.type,
-                  case .fileChange(let deleted)? = parser.parse(line: probe.lines[53])?.type,
+            guard let copyEvent = probe.records[51].event, let deleteEvent = probe.records[53].event,
+                  case .fileChange(let copied) = copyEvent.type, case .fileChange(let deleted) = deleteEvent.type,
+                  copied.timestamp == copyEvent.timestamp, deleted.timestamp == deleteEvent.timestamp,
                   copied.path == "café.txt", copied.operation == .copied,
                   deleted.path == "雪.txt", deleted.operation == .deleted else {
                 return report(name, slug, false, "(non-ASCII change records did not parse)")
@@ -10930,7 +11365,7 @@ enum ConfigSelfTest {
             try FileManager.default.moveItem(at: file, to: moved)
             try Data("skip this history\nunclosed".utf8).write(to: file)
             watcher.readPendingLines()
-            guard waitForLogFixture({ cancellations.count == 1 }) else {
+            guard waitForLogFixture({ cancellations.snapshot.count == 1 }) else {
                 return report(name, slug, false, "(old source cancellation did not run)")
             }
             try append(Data(" suffix\nreplacement event\n".utf8))
@@ -10949,15 +11384,13 @@ enum ConfigSelfTest {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let file = directory.appendingPathComponent("watch.log")
         let probe = WatcherProbe()
-        var requested = 0
-        var shouldThrow = true
+        let requested = WatcherTestState(0)
         let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { _, _ in
-            requested += 1
-            if shouldThrow {
-                shouldThrow = false
-                throw CocoaError(.fileReadUnknown)
+            try requested.withValue {
+                $0 += 1
+                if $0 == 1 { throw CocoaError(.fileReadUnknown) }
             }
-        })
+        }, observeFramedRecords: true)
         defer {
             watcher.stopWatching()
             try? FileManager.default.removeItem(at: directory)
@@ -10972,7 +11405,7 @@ enum ConfigSelfTest {
             try writer.write(contentsOf: line)
             try writer.close()
             guard waitForLogFixture({ probe.lines == ["recovered"] }),
-                  requested == 2, watcher.readOffset == UInt64(line.count) else {
+                  requested.snapshot == 2, watcher.readOffset == UInt64(line.count) else {
                 return report(name, slug, false, "(retry failed to resume from unsuccessful read)")
             }
 
@@ -10984,11 +11417,13 @@ enum ConfigSelfTest {
             let original = Data(history.utf8) + bytes.prefix(split)
             try original.write(to: startup)
             let startupProbe = WatcherProbe()
-            var startupReads: [(UInt64, Int)] = []
+            let startupReads = WatcherTestState([(UInt64, Int)]())
             let startupWatcher = LogWatcher(logPath: startup.path, observeFileEvents: false, recordRead: { offset, count in
-                startupReads.append((offset, count))
-                if startupReads.count == 1 { throw CocoaError(.fileReadUnknown) }
-            })
+                try startupReads.withValue {
+                    $0.append((offset, count))
+                    if $0.count == 1 { throw CocoaError(.fileReadUnknown) }
+                }
+            }, observeFramedRecords: true)
             startupWatcher.delegate = startupProbe
             startupWatcher.startWatching()
             defer { startupWatcher.stopWatching() }
@@ -10999,10 +11434,10 @@ enum ConfigSelfTest {
             try startupWriter.close()
             let windowOffset = UInt64(original.count - LogFileReader.chunkSize)
             guard waitForLogFixture({ startupWatcher.readOffset == UInt64(original.count + suffix.count) }),
-                  startupProbe.lines == [json], startupReads.count == 3,
-                  startupReads[0].0 == windowOffset, startupReads[1].0 == windowOffset,
-                  startupReads[0].1 == LogFileReader.chunkSize, startupReads[1].1 == LogFileReader.chunkSize,
-                  startupReads[2].0 == UInt64(original.count) else {
+                  startupProbe.lines == [json], startupReads.snapshot.count == 3,
+                  startupReads.snapshot[0].0 == windowOffset, startupReads.snapshot[1].0 == windowOffset,
+                  startupReads.snapshot[0].1 == LogFileReader.chunkSize, startupReads.snapshot[1].1 == LogFileReader.chunkSize,
+                  startupReads.snapshot[2].0 == UInt64(original.count) else {
                 return report(name, slug, false, "(startup retry changed its snapshot, replayed history, or lost split JSON)")
             }
 
@@ -11021,13 +11456,13 @@ enum ConfigSelfTest {
             try FileManager.default.removeItem(at: file)
             watcher.readPendingLines()
             watcher.stopWatching()
-            let baseline = requested
+            let baseline = requested.snapshot
             try Data("stale retry must ignore me\n".utf8).write(to: file)
             let quietUntil = Date().addingTimeInterval(1.25)
             while Date() < quietUntil {
                 RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
             }
-            guard requested == baseline, probe.lines == ["recovered", "polled"] else {
+            guard requested.snapshot == baseline, probe.lines == ["recovered", "polled"] else {
                 return report(name, slug, false, "(stopped generation resumed from retry)")
             }
             return report(name, slug, true)
@@ -12788,7 +13223,7 @@ enum ConfigSelfTest {
         guard let caseRange = source.range(of: "case .fileChange(var change):"),
               let guardRange = source.range(of: "guard !change.isMacMetadata else { break }",
                                             range: caseRange.upperBound..<source.endIndex),
-              let recentRange = source.range(of: "addRecentChange(change)", range: caseRange.upperBound..<source.endIndex),
+              let recentRange = source.range(of: "recentChanges.accept(change)", range: caseRange.upperBound..<source.endIndex),
               guardRange.lowerBound < recentRange.lowerBound else {
             return report(name, slug, false, "(SyncManager no longer skips metadata before Recent Changes)")
         }
