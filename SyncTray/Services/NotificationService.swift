@@ -4,8 +4,28 @@ import UserNotifications
 final class NotificationService {
     static let shared = NotificationService()
 
-    /// Per-profile pending file changes (keyed by profile ID)
-    private var pendingFileChanges: [UUID: [FileChange]] = [:]
+    private struct FileChangeBatch {
+        let directoryPath: String?
+        var count = 0
+        var samples: [FileChange] = []
+
+        init(firstChange: FileChange, syncDirectoryPath: String) {
+            directoryPath = syncDirectoryPath.isEmpty ? nil
+                : (syncDirectoryPath as NSString).appendingPathComponent(firstChange.directory)
+        }
+
+        mutating func append(_ change: FileChange) {
+            count += 1
+            if samples.count < 3 { samples.append(change) }
+        }
+
+        var body: String {
+            if count > 3 { return "\(count) files synced" }
+            return samples.map { "\($0.operation.rawValue): \($0.fileName)" }.joined(separator: "\n")
+        }
+    }
+
+    private var pendingBatches: [UUID: FileChangeBatch] = [:]
     /// Per-profile batch timers (keyed by profile ID)
     private var batchTimers: [UUID: Timer] = [:]
     private let batchDelay: TimeInterval = 2.0
@@ -20,9 +40,27 @@ final class NotificationService {
     /// Per-profile sync directory paths (keyed by profile ID)
     private var syncDirectoryPaths: [UUID: String] = [:]
 
+    private let submit: (UNNotificationRequest) -> Void
+
     private init() {
+        submit = { request in
+            UNUserNotificationCenter.current().add(request) { error in
+                if let error { print("Failed to send notification: \(error)") }
+            }
+        }
         setupNotificationCategories()
     }
+
+    #if DEBUG
+    init(testSubmit: @escaping (UNNotificationRequest) -> Void) {
+        submit = testSubmit
+    }
+
+    func pendingChangeState(for id: UUID) -> (count: Int, samples: [String], fireDate: Date?) {
+        let batch = pendingBatches[id]
+        return (batch?.count ?? 0, batch?.samples.map(\.path) ?? [], batchTimers[id]?.fireDate)
+    }
+    #endif
 
     private func setupNotificationCategories() {
         let openDirectoryAction = UNNotificationAction(
@@ -49,7 +87,7 @@ final class NotificationService {
 
     /// Clear pending file changes for a profile (called when sync starts)
     func clearPendingChanges(for profileId: UUID) {
-        pendingFileChanges[profileId] = nil
+        pendingBatches[profileId] = nil
         batchTimers[profileId]?.invalidate()
         batchTimers[profileId] = nil
     }
@@ -58,75 +96,54 @@ final class NotificationService {
         // Store sync directory path for this profile
         syncDirectoryPaths[profileId] = syncDirectoryPath
 
-        // Append to this profile's pending changes
-        if pendingFileChanges[profileId] == nil {
-            pendingFileChanges[profileId] = []
+        if pendingBatches[profileId] == nil {
+            pendingBatches[profileId] = FileChangeBatch(firstChange: change, syncDirectoryPath: syncDirectoryPath)
         }
-        pendingFileChanges[profileId]?.append(change)
+        pendingBatches[profileId]?.append(change)
 
-        // Invalidate and create a new timer for this profile
-        batchTimers[profileId]?.invalidate()
-        batchTimers[profileId] = Timer.scheduledTimer(withTimeInterval: batchDelay, repeats: false) { [weak self, profileId] _ in
-            self?.sendBatchedFileNotification(for: profileId)
+        // Move the existing deadline for this profile with each accepted change.
+        if let timer = batchTimers[profileId] {
+            timer.fireDate = Date().addingTimeInterval(batchDelay)
+        } else {
+            batchTimers[profileId] = Timer.scheduledTimer(withTimeInterval: batchDelay, repeats: false) {
+                [weak self] _ in
+                self?.sendBatchedFileNotification(for: profileId)
+            }
         }
     }
 
     func notifySyncCompleted(changesCount: Int, profileId: UUID, profileName: String, syncDirectoryPath: String) {
-        // Store sync directory path for this profile
         syncDirectoryPaths[profileId] = syncDirectoryPath
-
-        // Invalidate this profile's timer
-        batchTimers[profileId]?.invalidate()
-        batchTimers[profileId] = nil
-
-        if let changes = pendingFileChanges[profileId], !changes.isEmpty {
+        if pendingBatches[profileId] != nil {
             sendBatchedFileNotification(for: profileId, profileName: profileName)
         } else if changesCount == 0 {
             return
         }
-
-        // Clean up this profile's state
-        pendingFileChanges[profileId] = nil
         syncDirectoryPaths[profileId] = nil
     }
 
+    func removeState(forProfilesOutside remaining: Set<UUID>) {
+        for id in pendingBatches.keys where !remaining.contains(id) {
+            clearPendingChanges(for: id)
+        }
+        for id in syncDirectoryPaths.keys where !remaining.contains(id) {
+            syncDirectoryPaths[id] = nil
+        }
+        for id in hasNotifiedDriveNotMounted.keys where !remaining.contains(id) {
+            hasNotifiedDriveNotMounted[id] = nil
+        }
+    }
+
     private func sendBatchedFileNotification(for profileId: UUID, profileName: String? = nil) {
-        guard let changes = pendingFileChanges[profileId], !changes.isEmpty else { return }
-
-        // Clear this profile's pending changes
-        pendingFileChanges[profileId] = nil
-
-        let title = profileName != nil ? "SyncTray: \(profileName!)" : "SyncTray"
-        let body: String
-
-        if changes.count <= 3 {
-            let fileNames = changes.map { change in
-                "\(change.operation.rawValue): \(change.fileName)"
-            }
-            body = fileNames.joined(separator: "\n")
-        } else {
-            body = "\(changes.count) files synced"
-        }
-
-        // Get directory from first change for "Open Directory" action
-        let directoryPath: String?
-        if let firstChange = changes.first {
-            let syncDir = syncDirectoryPaths[profileId] ?? ""
-            if !syncDir.isEmpty {
-                directoryPath = (syncDir as NSString).appendingPathComponent(firstChange.directory)
-            } else {
-                directoryPath = nil
-            }
-        } else {
-            directoryPath = nil
-        }
-
+        guard let batch = pendingBatches[profileId] else { return }
+        clearPendingChanges(for: profileId)
         sendNotification(
-            title: title,
-            body: body,
+            title: profileName.map { "SyncTray: \($0)" } ?? "SyncTray",
+            body: batch.body,
             sound: .default,
-            directoryPath: directoryPath,
-            profileId: profileId
+            directoryPath: batch.directoryPath,
+            profileId: profileId,
+            useCachedDirectory: false
         )
     }
 
@@ -227,7 +244,8 @@ final class NotificationService {
         sound: UNNotificationSound?,
         isCritical: Bool = false,
         directoryPath: String? = nil,
-        profileId: UUID? = nil
+        profileId: UUID? = nil,
+        useCachedDirectory: Bool = true
     ) {
         let content = UNMutableNotificationContent()
         content.title = title
@@ -245,7 +263,7 @@ final class NotificationService {
         // Add directory path for "Open Directory" action
         if let path = directoryPath {
             content.userInfo["directoryPath"] = path
-        } else if let profileId = profileId, let syncDir = syncDirectoryPaths[profileId], !syncDir.isEmpty {
+        } else if useCachedDirectory, let profileId = profileId, let syncDir = syncDirectoryPaths[profileId], !syncDir.isEmpty {
             content.userInfo["directoryPath"] = syncDir
         }
 
@@ -260,10 +278,6 @@ final class NotificationService {
             trigger: nil
         )
 
-        UNUserNotificationCenter.current().add(request) { error in
-            if let error = error {
-                print("Failed to send notification: \(error)")
-            }
-        }
+        submit(request)
     }
 }

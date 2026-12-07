@@ -104,8 +104,8 @@ struct ProfileDetailView: View {
     @State private var foldersError: String?
 
     // File monitoring for resumed syncs
-    @State private var logFileMonitor: DispatchSourceFileSystemObject?
-    @State private var logFileDescriptor: Int32 = -1
+    @State private var logFileMonitor: DetailLogMonitor?
+    @State private var logMonitorGeneration = UUID()
 
     // Alert for sync already in progress
     @State private var showingSyncInProgressAlert: Bool = false
@@ -439,7 +439,13 @@ struct ProfileDetailView: View {
             stopLogFileMonitor()
         }
         .onChange(of: profile.id) { _ in
+            resetResumedLog()
             loadProfileValues()
+            checkForRunningInitialSync()
+        }
+        .onChange(of: profile.logPath) { _ in
+            resetResumedLog()
+            checkForRunningInitialSync()
         }
         .onChange(of: rcloneRemote) { newRemote in
             // Auto-fetch folders when a remote is selected
@@ -1465,7 +1471,10 @@ struct ProfileDetailView: View {
                         }
                         .buttonStyle(.plain)
                         .help("Open log file")
-                        Button(action: { showResyncOutput = false }) {
+                        Button(action: {
+                            showResyncOutput = false
+                            if logFileMonitor != nil { resetResumedLog() }
+                        }) {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(.secondary)
                         }
@@ -4660,9 +4669,6 @@ struct ProfileDetailView: View {
     private func checkForRunningInitialSync() {
         let syncLogPath = profile.logPath
 
-        // Check if initial log exists (indicates an initial sync was started by this view)
-        guard FileManager.default.fileExists(atPath: syncLogPath) else { return }
-
         // Check if SyncManager detected a running sync for this profile
         // SyncManager uses lock file detection which is more reliable than pgrep.
         //
@@ -4681,105 +4687,53 @@ struct ProfileDetailView: View {
         startTailingLogFile(at: syncLogPath)
     }
 
-    /// Start tailing a log file for resumed sync monitoring
     private func startTailingLogFile(at path: String) {
-        // Read existing content
-        if let existingContent = try? String(contentsOfFile: path, encoding: .utf8) {
-            let lines = existingContent.components(separatedBy: "\n").filter { !$0.isEmpty }
-            resyncOutputLines = Array(lines.suffix(maxOutputLines))
-        }
-
-        // Open file for monitoring
-        logFileDescriptor = open(path, O_RDONLY)
-        guard logFileDescriptor >= 0 else { return }
-
-        // Seek to end of file so we only get new content
-        lseek(logFileDescriptor, 0, SEEK_END)
-
-        // Create dispatch source for file changes
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: logFileDescriptor,
-            eventMask: [.write, .extend],
-            queue: DispatchQueue.global(qos: .userInitiated)
-        )
-
-        // Capture the file descriptor for the closures
-        let fd = logFileDescriptor
-
-        source.setEventHandler {
-            // Read new content
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            let bytesRead = read(fd, &buffer, buffer.count)
-
-            if bytesRead > 0 {
-                if let newContent = String(bytes: buffer[0..<bytesRead], encoding: .utf8) {
-                    let lines = newContent.components(separatedBy: "\n").filter { !$0.isEmpty }
-                    if !lines.isEmpty {
-                        DispatchQueue.main.async { [self] in
-                            self.appendOutputLines(lines)
-                        }
-                    }
-                }
-            }
-        }
-
-        source.setCancelHandler {
-            if fd >= 0 {
-                close(fd)
-            }
-        }
-
-        logFileMonitor = source
-        source.resume()
-
-        // Also start a timer to check if rclone is still running
-        startSyncCompletionMonitor()
-    }
-
-    /// Monitor for sync completion (when sync process exits)
-    /// Uses lock file check which is more reliable than pgrep
-    private func startSyncCompletionMonitor() {
-        // Capture needed values for background check
-        let lockPath = profile.lockFilePath
-
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5) { [self] in
-            // Check if sync is still running via lock file
-            let isRunning = self.checkSyncRunningViaLockFile(at: lockPath)
-
-            if !isRunning {
-                DispatchQueue.main.async {
-                    self.handleResumedSyncCompletion()
-                }
-            } else {
-                // Keep checking
-                self.startSyncCompletionMonitor()
-            }
-        }
-    }
-
-    /// Check if sync is running via lock file (can be called from background)
-    private func checkSyncRunningViaLockFile(at lockPath: String) -> Bool {
-        let holder = SyncRunLock.parseHolder(try? String(contentsOfFile: lockPath, encoding: .utf8))
-        return SyncRunLock.isLive(holder, isAlive: SyncRunLock.processIsAlive)
-    }
-
-    /// Handle completion of a resumed sync
-    private func handleResumedSyncCompletion() {
         stopLogFileMonitor()
-
-        // Update state
-        appendOutputLine("")
-        appendOutputLine(syncManager.wasRunAborted(for: profile.id) ? "■ Sync aborted" : "✓ Sync completed")
-
-        isRunningResync = false
-        syncManager.setSyncing(for: profile.id, isSyncing: false)
-        syncManager.refreshSettings()
+        let generation = logMonitorGeneration
+        let profileId = profile.id
+        let lockPath = profile.lockFilePath
+        let settleProfile = syncManager.resumedDetailCompletion(for: profileId)
+        let monitor = DetailLogMonitor(path: path, isRunning: {
+            let holder = SyncRunLock.parseHolder(try? String(contentsOfFile: lockPath, encoding: .utf8))
+            return SyncRunLock.isLive(holder, isAlive: SyncRunLock.processIsAlive)
+        }, deliver: { lines, result in
+            guard logMonitorGeneration == generation else { return }
+            resyncOutputLines = lines
+            if let result {
+                stopLogFileMonitor()
+                let completion: String
+                switch result {
+                case .drained:
+                    completion = syncManager.wasRunAborted(for: profileId) ? "■ Sync aborted" : "✓ Sync completed"
+                case .readFailed:
+                    completion = "⚠️ Could not read the end of the sync log. Output may be incomplete."
+                }
+                var payload = lines.reduce(completion.utf8.count) { $0 + $1.utf8.count }
+                while resyncOutputLines.count > maxOutputLines - 2 || payload > 16 * 1024 * 1024 {
+                    payload -= resyncOutputLines.removeFirst().utf8.count
+                }
+                appendOutputLine("")
+                appendOutputLine(completion)
+                isRunningResync = false
+                settleProfile()
+            }
+        })
+        logFileMonitor = monitor
+        monitor.start()
     }
 
-    /// Stop the log file monitor
     private func stopLogFileMonitor() {
-        logFileMonitor?.cancel()
+        logMonitorGeneration = UUID()
+        logFileMonitor?.stop()
         logFileMonitor = nil
+    }
+
+    private func resetResumedLog() {
+        guard logFileMonitor != nil else { return }
+        stopLogFileMonitor()
+        resyncOutputLines = []
+        showResyncOutput = false
+        isRunningResync = false
     }
 
     /// Write content to the initial sync log file

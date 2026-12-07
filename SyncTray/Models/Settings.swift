@@ -40,9 +40,17 @@ struct SyncTraySettings {
 
     // MARK: - Telemetry Settings
 
+    // Evaluate from process arguments so no fixture can initialize telemetry before
+    // the suite starts, and keep the user's persisted opt-in untouched.
+    #if DEBUG
+    static let isRunningSelfTest = CommandLine.arguments.dropFirst().contains("--self-test")
+    #else
+    static let isRunningSelfTest = false
+    #endif
+
     /// Whether anonymous telemetry is enabled. Off by default (opt-in).
     static var telemetryEnabled: Bool {
-        get { defaults.bool(forKey: Keys.telemetryEnabled) }
+        get { !isRunningSelfTest && defaults.bool(forKey: Keys.telemetryEnabled) }
         set { defaults.set(newValue, forKey: Keys.telemetryEnabled) }
     }
 
