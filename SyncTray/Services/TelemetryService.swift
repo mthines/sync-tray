@@ -2626,7 +2626,7 @@ final class TelemetryService {
             ResourceAttributes.osType.rawValue: .string("darwin"),
             ResourceAttributes.osVersion.rawValue: .string(osVersion),
         ]
-        if includeInstallIdentity {
+        if includeInstallIdentity && !SyncTraySettings.isRunningSelfTest {
             attrs["service.instance.id"] = .string(SyncTraySettings.installationId)
             attrs["enduser.id"] = .string(SyncTraySettings.anonymousUserId)
         }
@@ -3773,8 +3773,14 @@ extension TelemetryService {
     /// The exporter's auth headers (`OTEL_EXPORTER_OTLP_HEADERS` or `DASH0_AUTH_TOKEN`).
     static var diagnosticExportHeaders: [(String, String)] { authHeaders }
 
-    /// Whether this build can upload at all — the same condition `setupOTel` uses.
-    static var isDiagnosticExportConfigured: Bool { !authHeaders.isEmpty }
+    /// Whether a user-initiated diagnostic upload is available.
+    static var isDiagnosticExportConfigured: Bool { !SyncTraySettings.isRunningSelfTest && !authHeaders.isEmpty }
+
+    #if DEBUG
+    var hasConfiguredProviders: Bool {
+        meterProvider != nil || tracerProvider != nil || loggerProvider != nil
+    }
+    #endif
 
     /// The resource attributes every telemetry signal carries (`service.name`,
     /// `service.version`, `host.arch`, `deployment.environment.name`, …), as strings — plus

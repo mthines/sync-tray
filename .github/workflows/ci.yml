@@ -268,7 +268,44 @@ jobs:
             echo "Debug binary not found at $APP — the build layout changed."
             exit 1
           fi
-          "$APP" --self-test
+          python3 - "$APP" <<'PY'
+          import http.server
+          import os
+          import subprocess
+          import sys
+          import threading
+          import urllib.request
+
+          class Recorder(http.server.ThreadingHTTPServer):
+              connections = 0
+
+              def get_request(self):
+                  connection = super().get_request()
+                  self.connections += 1
+                  return connection
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(204)
+                  self.end_headers()
+
+          with Recorder(("127.0.0.1", 0), Handler) as recorder:
+              server = threading.Thread(target=recorder.serve_forever, daemon=True)
+              server.start()
+              try:
+                  endpoint = f"http://127.0.0.1:{recorder.server_port}"
+                  with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(endpoint, timeout=5) as probe:
+                      assert probe.status == 204 and recorder.connections == 1
+                  environment = dict(os.environ, OTEL_EXPORTER_OTLP_ENDPOINT=endpoint,
+                                     OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer self-test-only")
+                  # NSArgumentDomain opts this subprocess in without writing its defaults.
+                  result = subprocess.run([sys.argv[1], "--self-test", "-telemetryEnabled", "YES"], env=environment)
+                  assert recorder.connections == 1, "Self-test contacted the loopback OTLP recorder"
+                  print("Self-test loopback OTLP connections: 0 (recorder probe passed)", flush=True)
+                  sys.exit(result.returncode)
+              finally:
+                  recorder.shutdown()
+          PY
 
   # ===========================================================================
   # version — calculate the next version from conventional commits and create

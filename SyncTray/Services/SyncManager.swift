@@ -192,10 +192,77 @@ struct ProfileHeartbeatReports {
 }
 
 @MainActor
+final class RecentChangesStore: ObservableObject {
+    typealias Schedule = (DispatchTime, @escaping @MainActor () -> Void) -> DispatchWorkItem
+
+    @Published private(set) var snapshot: [FileChange] = []
+    private var buffer: [FileChange] = []
+    private var isPresented = false
+    private var generation: UInt64 = 0
+    private var lastFlush: DispatchTime = .now()
+    private var pending: DispatchWorkItem?
+    private let now: () -> DispatchTime
+    private let schedule: Schedule
+
+    init(now: @escaping () -> DispatchTime = { .now() }, schedule: @escaping Schedule = { deadline, action in
+        let work = DispatchWorkItem { MainActor.assumeIsolated { action() } }
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: work)
+        return work
+    }) {
+        self.now = now
+        self.schedule = schedule
+    }
+
+    func setPresented(_ presented: Bool) {
+        guard presented != isPresented else { return }
+        isPresented = presented
+        generation &+= 1
+        if presented {
+            flush(at: now())
+        } else {
+            pending?.cancel()
+            pending = nil
+        }
+    }
+
+    func accept(_ change: FileChange) {
+        if buffer.count == 6 {
+            buffer.removeLast()
+        }
+        buffer.insert(change, at: 0)
+
+        guard isPresented, pending == nil else { return }
+        let time = now()
+        let deadline = lastFlush + .milliseconds(250)
+        if time >= deadline {
+            flush(at: time)
+        } else {
+            let scheduledGeneration = generation
+            pending = schedule(deadline) { [weak self] in
+                guard let self, self.isPresented, self.generation == scheduledGeneration else { return }
+                self.pending = nil
+                self.flush(at: self.now())
+            }
+        }
+    }
+
+    private func flush(at time: DispatchTime) {
+        lastFlush = time
+        if snapshot != buffer {
+            snapshot = buffer
+        }
+    }
+
+    #if DEBUG
+    var bufferedChanges: [FileChange] { buffer }
+    #endif
+}
+
+@MainActor
 final class SyncManager: ObservableObject {
     @Published private(set) var currentState: SyncState = .idle
     @Published private(set) var lastSyncTime: Date?
-    @Published private(set) var recentChanges: [FileChange] = []
+    let recentChanges: RecentChangesStore
     /// Profiles with an in-flight app-initiated ("Sync Now" / directory-watch) run.
     /// Per-profile so one hung profile no longer blocks manual syncs for all others.
     @Published private(set) var manualSyncingProfiles: Set<UUID> = []
@@ -410,8 +477,7 @@ final class SyncManager: ObservableObject {
     // What last kicked off a sync per profile (manual | directory_watch | startup), consumed
     // and cleared by the `.syncStarted` handler to attribute `sync.trigger`. Absent = scheduled.
     private var pendingSyncTrigger: [UUID: String] = [:]
-    private let logParser = LogParser()
-    private let notificationService = NotificationService.shared
+    private let notificationService: NotificationService
     private let setupService = SyncSetupService.shared
     private let cacheService = VFSCacheService.shared
 
@@ -432,7 +498,7 @@ final class SyncManager: ObservableObject {
     // Probes are 120s apart, so 3 in a row means ~6 minutes of stable primary.
     private let primaryRecoveryRequiredStreak = 3
     private var workspaceObserver: NSObjectProtocol?
-    private var currentSyncChanges: [UUID: [FileChange]] = [:]
+    private var currentSyncChangeCounts: [UUID: Int] = [:]
     private var cancellables = Set<AnyCancellable>()
 
     // MARK: - FinderSync IPC Constants
@@ -473,6 +539,9 @@ final class SyncManager: ObservableObject {
     private var monitoringExternalSyncs: Set<UUID> = []
 
     /// Timers polling for sync completion
+    private var syncRunGenerations: [UUID: UUID] = [:]
+    private var externalCompletions: [UUID: ExternalCompletion] = [:]
+    private var externalLookups: [UUID: ExternalCompletion] = [:]
     private var syncCompletionPollers: [UUID: DispatchSourceTimer] = [:]
 
     // MARK: - Auto-Fix Backoff State
@@ -542,10 +611,10 @@ final class SyncManager: ObservableObject {
     /// writing its last line.
     private let autoFixLockRetryDelay: TimeInterval = 5
 
-    private let maxRecentChanges = 20
-
     init(profileStore: ProfileStore? = nil) {
+        recentChanges = RecentChangesStore()
         self.profileStore = profileStore ?? ProfileStore()
+        notificationService = .shared
         setupWorkspaceObserver()
         setupProfileObserver()
         cleanupStaleLockFiles()
@@ -584,6 +653,660 @@ final class SyncManager: ObservableObject {
         refreshSettingsFile()
         startConfigWatcher()
     }
+
+    #if DEBUG
+    private init(
+        testingWith store: ProfileStore,
+        notifications: NotificationService = .shared,
+        recentChanges: RecentChangesStore? = nil
+    ) {
+        self.recentChanges = recentChanges ?? RecentChangesStore()
+        profileStore = store
+        notificationService = notifications
+    }
+
+    static func testWatcherCheckpoints(store: ProfileStore, directory: URL) throws -> String? {
+        let manager = SyncManager(testingWith: store, notifications: NotificationService(testSubmit: { _ in }))
+        let profile = SyncProfile(name: "Checkpoint fixture", localSyncPath: directory.path, isMuted: true)
+        store.profiles = [profile]
+        let file = directory.appendingPathComponent("checkpoints.log")
+        try Data().write(to: file)
+        let largestRequest = WatcherTestState(0)
+        let watcher = LogWatcher(logPath: file.path, recordRead: { _, size in
+            largestRequest.withValue { $0 = max($0, size) }
+        })
+        watcher.profileID = profile.id
+        watcher.delegate = manager
+        watcher.startWatching()
+        manager.logWatchers[profile.id] = watcher
+        defer {
+            watcher.stopWatching()
+            manager.logWatchers[profile.id] = nil
+        }
+        let writer = try FileHandle(forWritingTo: file)
+        defer { try? writer.close() }
+
+        let record = #"{"level":"info","msg":"Copied (new)","object":"ordinary.txt","time":"2026-12-02T12:00:00.000Z"}"# + "\n"
+        var previous = 0
+        for (expected, checkpoint) in [(10_000, "checkpoint-010000.txt"), (100_000, "checkpoint-100000.txt")] {
+            let opening = String(repeating: record, count: expected - previous - 1)
+            let final = record.replacingOccurrences(of: "ordinary.txt", with: checkpoint)
+            try writer.write(contentsOf: Data((opening + final).utf8))
+            let eof = try writer.offset()
+            let deadline = Date().addingTimeInterval(90)
+            while watcher.readOffset < eof && Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            guard watcher.readOffset == eof, manager.currentSyncChangeCounts[profile.id] == expected,
+                  manager.recentChanges.bufferedChanges.first?.path == checkpoint,
+                  largestRequest.snapshot == LogFileReader.chunkSize else {
+                return "incorrect cursor or accepted count at \(checkpoint): offset \(watcher.readOffset)/\(eof), count \(manager.currentSyncChangeCounts[profile.id] ?? 0)"
+            }
+            print("AC-LM11 \(checkpoint) accepted \(expected) records and drained EOF at byte \(eof)")
+            previous = expected
+        }
+        return nil
+    }
+
+    static func testWatcherAbortDrain(store: ProfileStore, directory: URL) throws -> String? {
+        var alerts: [String] = []
+        let notifications = NotificationService(testSubmit: { alerts.append($0.content.body) })
+        let manager = SyncManager(testingWith: store, notifications: notifications)
+        let profile = SyncProfile(name: "Abort fixture", localSyncPath: directory.path)
+        let id = profile.id
+        store.profiles = [profile]
+        let file = directory.appendingPathComponent("abort.log")
+        try Data().write(to: file)
+        let readState = WatcherTestState((offsets: [UInt64](), injectFailure: false, failedAttempts: 0))
+        let failedOffset = UInt64(3 * LogFileReader.chunkSize)
+        let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { offset, _ in
+            try readState.withValue {
+                $0.offsets.append(offset)
+                if $0.injectFailure && offset == failedOffset {
+                    $0.failedAttempts += 1
+                    if $0.failedAttempts == 1 { throw CocoaError(.fileReadUnknown) }
+                }
+            }
+        })
+        watcher.profileID = profile.id
+        watcher.delegate = manager
+        watcher.startWatching()
+        _ = watcher.readOffset
+        manager.logWatchers[id] = watcher
+        defer {
+            watcher.stopWatching()
+            manager.logWatchers[id] = nil
+        }
+
+        let failure = "2026-12-02 12:00:00 - Bisync failed with exit code 1\n"
+        let filler = String(repeating: String(repeating: "x", count: 4095) + "\n", count: 57)
+        let oldRun = Data((filler + failure).utf8)
+        let writer = try FileHandle(forWritingTo: file)
+        defer { try? writer.close() }
+        try writer.write(contentsOf: oldRun)
+        manager.abortingProfiles.insert(id)
+        manager.profileStates[id] = .syncing
+        let started = ContinuousClock.now
+        guard watcher.readPendingLines() == .drained else { return "normal abort drain failed" }
+        let elapsed = started.duration(to: .now)
+        let milliseconds = Double(elapsed.components.seconds) * 1000
+            + Double(elapsed.components.attoseconds) / 1e15
+        guard watcher.readOffset == UInt64(oldRun.count), readState.snapshot.offsets.count == 4, alerts.isEmpty else {
+            return "normal abort did not drain four batches synchronously"
+        }
+        print("AC-LM10 normal synchronous abort drain: \(oldRun.count) bytes, \(String(format: "%.2f", milliseconds)) ms")
+
+        // Begin the transient-failure case on the same watcher after reinitializing the file.
+        watcher.stopWatching()
+        try writer.truncate(atOffset: 0)
+        try writer.seek(toOffset: 0)
+        watcher.startWatching()
+        _ = watcher.readOffset
+        readState.withValue {
+            $0.offsets.removeAll()
+            $0.injectFailure = true
+        }
+        try writer.write(contentsOf: oldRun)
+        manager.abortingProfiles.insert(id)
+        manager.profileStates[id] = .syncing
+        var settledOffset: UInt64?
+        let task = Task {
+            await manager.finishAbort(for: profile, outcome: "self-test")
+            settledOffset = watcher.readOffset
+        }
+        defer {
+            if settledOffset == nil {
+                watcher.stopWatching()
+                manager.logWatchers[id] = nil
+                task.cancel()
+            }
+        }
+        func waitFor(_ predicate: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(6)
+            while !predicate() && Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            return predicate()
+        }
+        guard waitFor({ readState.snapshot.failedAttempts == 1 }), watcher.readOffset == failedOffset,
+              manager.isAborting(for: id), alerts.isEmpty,
+              !manager.canStartRun(for: profile),
+              manager.beginExclusiveRun(for: profile, source: .unlockAndResync) == nil else {
+            return "failed fourth chunk released abort ownership or admitted a new run"
+        }
+        let afterBoundary = Data("appended after captured EOF\n".utf8)
+        try writer.write(contentsOf: afterBoundary)
+        guard waitFor({ settledOffset != nil }), settledOffset == UInt64(oldRun.count), readState.snapshot.failedAttempts == 2,
+              readState.snapshot.offsets.prefix(5).count == 5,
+              alerts.isEmpty, manager.profileErrors[id] == nil, manager.profileStates[id] == .idle,
+              !manager.isAborting(for: id) else {
+            return "abort retry did not drain the original EOF under suppression"
+        }
+        print("AC-LM10 abort retry held ownership and drained captured EOF at byte \(oldRun.count)")
+
+        // A live ownership token distinguishes the next start from a trailing marker
+        // without writing lock files or launching rclone in the test.
+        guard case .granted(let token) = manager.exclusiveRunRegistry.begin(
+            profileId: id, source: .unlockAndResync, runLock: .none, sessionLock: .none,
+            isAlive: { _ in false }, now: Date(), placeholder: "self-test"
+        ) else {
+            return "could not mark fixture's new run live"
+        }
+        defer { manager.exclusiveRunRegistry.end(token) }
+        let newRun = Data(("2026-12-02 12:01:00 - Starting bisync\n" + failure).utf8)
+        try writer.write(contentsOf: newRun)
+        watcher.readPendingLines()
+        guard watcher.readOffset == UInt64(oldRun.count + afterBoundary.count + newRun.count), alerts.count == 1,
+              case .error = manager.profileStates[id] else { return "new run did not report its own failure exactly once" }
+        return nil
+    }
+
+    static func testWatcherAbortAbandon(store: ProfileStore, directory: URL) throws -> String? {
+        let directScenarios = ["direct runs", "replaced between launches", "truncated between launches"]
+        for scenario in ["persistent read failure", "cancelled sleep", "missing path", "external restart"] + directScenarios {
+            var alerts: [String] = []
+            let notifications = NotificationService(testSubmit: { alerts.append($0.content.body) })
+            let manager = SyncManager(testingWith: store, notifications: notifications)
+            let profile = SyncProfile(name: scenario, localSyncPath: directory.path)
+            let id = profile.id
+            store.profiles = [profile]
+            let file = directory.appendingPathComponent("recover.log")
+            let hidden = directory.appendingPathComponent("hidden.log")
+            try Data().write(to: file, options: .atomic)
+            let failReads = WatcherTestState(true)
+            var waits = 0
+            var settled = false
+            let watcher = LogWatcher(logPath: file.path, observeFileEvents: false, recordRead: { _, _ in
+                if failReads.snapshot { throw CocoaError(.fileReadUnknown) }
+            })
+            watcher.profileID = profile.id
+            watcher.delegate = manager
+            watcher.startWatching()
+            manager.logWatchers[id] = watcher
+            defer {
+                watcher.stopWatching()
+                manager.logWatchers[id] = nil
+            }
+
+            let old = "2026-12-02 12:00:00 - Bisync failed with exit code 1\n"
+            let new = "2026-12-02 12:01:00 - Starting bisync\n"
+                + "2026-12-02 12:02:00 - Bisync failed with exit code 2\n"
+            try Data(old.utf8).write(to: file)
+            let pathIsMissing = scenario == "missing path" || scenario == "external restart" || scenario == "direct runs"
+            if pathIsMissing { try FileManager.default.moveItem(at: file, to: hidden) }
+            manager.abortingProfiles.insert(id)
+            manager.profileStates[id] = .syncing
+            let task = Task {
+                await manager.finishAbort(for: profile, outcome: "self-test", waitForLogRetry: {
+                    waits += 1
+                    if scenario == "cancelled sleep" { try await Task.sleep(nanoseconds: 60_000_000_000) }
+                })
+                settled = true
+            }
+            manager.abortTasks[id] = task
+            defer { task.cancel() }
+            func waitFor(_ predicate: () -> Bool) -> Bool {
+                let deadline = Date().addingTimeInterval(5)
+                while !predicate() && Date() < deadline {
+                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+                }
+                return predicate()
+            }
+
+            if scenario == "cancelled sleep" {
+                guard waitFor({ waits == 1 }), manager.isAborting(for: id) else {
+                    return "abort did not reach its cancellable wait"
+                }
+                task.cancel()
+            }
+            guard waitFor({ settled }), waits == (scenario == "cancelled sleep" ? 1 : 3),
+                  !manager.isAborting(for: id), manager.abortTasks[id] == nil,
+                  manager.canStartRun(for: profile), manager.profileStates[id] == .idle, alerts.isEmpty else {
+                return "\(scenario) did not release stopping or restart gates"
+            }
+            if directScenarios.contains(scenario) {
+                let firstChange = "first-direct.txt"
+                let secondChange = "second-direct.txt"
+                func appendDirectRun(source: ExclusiveRunSource, change: String, succeeded: Bool) throws -> UInt64? {
+                    guard let token = manager.beginExclusiveRun(for: profile, source: source) else { return nil }
+                    defer {
+                        SyncRunLock.releaseIfOwned(path: profile.lockFilePath, ownTokens: [token.placeholder])
+                        manager.endExclusiveRun(token)
+                    }
+                    guard SyncRunLock.parseHolder(try String(contentsOfFile: profile.lockFilePath, encoding: .utf8))
+                            == .pid(getpid()) else { return nil }
+                    let record = #"{"level":"info","msg":"Copied (new)","object":"\#(change)","time":"2026-12-02T12:01:30.000Z"}"#
+                    let terminal = succeeded ? "Bisync completed successfully" : "Bisync failed with exit code 2"
+                    let batch = "2026-12-02 12:01:00 - Starting bisync\n"
+                        + record + "\n2026-12-02 12:02:00 - " + terminal + "\n"
+                    let writer = try FileHandle(forWritingTo: file)
+                    defer { try? writer.close() }
+                    try writer.seekToEnd()
+                    try writer.write(contentsOf: Data(batch.utf8))
+                    return try writer.offset()
+                }
+
+                guard try appendDirectRun(source: .forceSync, change: firstChange, succeeded: true) != nil,
+                      manager.canStartRun(for: profile) else {
+                    return "\(scenario) did not acquire and release the first run lock"
+                }
+                if scenario == "replaced between launches" {
+                    try Data(old.utf8).write(to: file, options: .atomic)
+                } else if scenario == "truncated between launches" {
+                    let truncating = try FileHandle(forWritingTo: file)
+                    defer { try? truncating.close() }
+                    try truncating.truncate(atOffset: 0)
+                }
+                guard let end = try appendDirectRun(source: scenario == "direct runs" ? .smartFix : .resync,
+                                                   change: secondChange, succeeded: false),
+                      manager.canStartRun(for: profile), manager.recentChanges.bufferedChanges.isEmpty, alerts.isEmpty else {
+                    return "\(scenario) did not finish both direct writers before recovery"
+                }
+                failReads.withValue { $0 = false }
+                let expected = scenario == "direct runs" ? [secondChange, firstChange] : [secondChange]
+                let expectedAlerts = scenario == "direct runs"
+                    ? ["Copied: " + firstChange, "Sync failed: Exit code 2"]
+                    : ["Sync failed: Exit code 2"]
+                guard waitFor({ watcher.readOffset == end && manager.profileStates[id] == .error("Exit code 2") }),
+                      manager.recentChanges.bufferedChanges.map(\.path) == expected, alerts == expectedAlerts else {
+                    return "\(scenario) lost, duplicated, or reordered direct-run events"
+                }
+                print("AC-LM12 \(scenario) delivered \(expected.reversed().joined(separator: ", ")) through byte \(end)")
+                if pathIsMissing { try FileManager.default.removeItem(at: hidden) }
+                continue
+            }
+
+            func writeNewRun() throws {
+                let writer = try FileHandle(forWritingTo: file)
+                defer { try? writer.close() }
+                try writer.seekToEnd()
+                try writer.write(contentsOf: Data(new.utf8))
+            }
+            if scenario == "external restart" {
+                // A restored file without an app-owned boundary still starts at EOF.
+                try FileManager.default.moveItem(at: hidden, to: file)
+                failReads.withValue { $0 = false }
+                guard waitFor({ watcher.readOffset == UInt64(old.utf8.count) }), alerts.isEmpty else {
+                    return "external recovery replayed ambiguous history"
+                }
+                guard case .granted(let token) = manager.exclusiveRunRegistry.begin(
+                    profileId: id, source: .unlockAndResync, runLock: .none, sessionLock: .none,
+                    isAlive: { _ in false }, now: Date(), placeholder: "self-test"
+                ) else { return "external recovery could not mark its next run live" }
+                defer { manager.exclusiveRunRegistry.end(token) }
+                try writeNewRun()
+                watcher.readPendingLines()
+            } else {
+                if scenario == "missing path", FileManager.default.fileExists(atPath: file.path) {
+                    return "fixture log must remain absent until Sync Now launches"
+                }
+                // Exercise the launch wrapper used by Sync Now. Both new records are
+                // on disk before the watcher can recover. Keep the stale file hidden.
+                try manager.launchSyncWriter(for: id) {
+                    try writeNewRun()
+                }
+                guard manager.profileStates[id] == .idle, alerts.isEmpty else {
+                    return "fixture delivered records before recovery"
+                }
+                if scenario == "missing path" { try FileManager.default.removeItem(at: hidden) }
+                failReads.withValue { $0 = false }
+            }
+            let end = UInt64(new.utf8.count + (scenario == "missing path" ? 0 : old.utf8.count))
+            guard waitFor({ watcher.readOffset == end }), alerts == ["Sync failed: Exit code 2"],
+                  manager.profileStates[id] == .error("Exit code 2") else {
+                return "\(scenario) did not report only the new run's failure"
+            }
+            print("AC-LM12 \(scenario) released abort ownership after \(waits) waits and delivered only the new run's failure at byte \(end)")
+        }
+        return nil
+    }
+
+    static func testBoundedChangeRetention(store: ProfileStore) -> String? {
+        var notices: [(title: String, body: String, path: String?, profileId: String?)] = []
+        let notifications = NotificationService(testSubmit: { request in
+            let content = request.content
+            notices.append((content.title, content.body, content.userInfo["directoryPath"] as? String,
+                            content.userInfo["profileId"] as? String))
+        })
+        let start = DispatchTime(uptimeNanoseconds: 1_000_000_000)
+        var clock = start
+        var scheduled: [(deadline: DispatchTime, action: @MainActor () -> Void, work: DispatchWorkItem)] = []
+        let recent = RecentChangesStore(now: { clock }, schedule: { deadline, action in
+            let work = DispatchWorkItem {}
+            scheduled.append((deadline, action, work))
+            return work
+        })
+        let manager = SyncManager(testingWith: store, notifications: notifications, recentChanges: recent)
+        let main = SyncProfile(name: "First", localSyncPath: "/fixture/first")
+        var other = SyncProfile(name: "Second", localSyncPath: "/fixture/second")
+        store.profiles = [main, other]
+        defer { notifications.removeState(forProfilesOutside: []) }
+        let now = Date()
+        func emit(_ type: ParsedLogEvent.EventType, for profile: SyncProfile) {
+            manager.processLogEvent(ParsedLogEvent(timestamp: now, type: type, rawLine: ""), profileId: profile.id)
+        }
+        func change(_ path: String, for profile: SyncProfile) {
+            emit(.fileChange(FileChange(timestamp: now, path: path, operation: .copied)), for: profile)
+        }
+        func pending(_ profile: SyncProfile) -> (count: Int, samples: [String], fireDate: Date?) {
+            notifications.pendingChangeState(for: profile.id)
+        }
+        func clean(_ profile: SyncProfile) -> Bool {
+            pending(profile).count == 0 && pending(profile).fireDate == nil
+        }
+
+        var publicationCount = 0
+        var largestSnapshot = 0
+        var latestSnapshot: [FileChange] = []
+        let observation = recent.$snapshot.dropFirst().sink { snapshot in
+            publicationCount += 1
+            largestSnapshot = max(largestSnapshot, snapshot.count)
+            latestSnapshot = snapshot
+        }
+        defer { observation.cancel() }
+
+        emit(.syncCompleted, for: main)
+        change("nested/.DS_Store", for: main)
+        guard publicationCount == 0, manager.recentChanges.bufferedChanges.isEmpty,
+              notices.isEmpty, clean(main) else {
+            return "zero accepted changes produced a snapshot or notice"
+        }
+        recent.setPresented(true)
+        guard publicationCount == 0, latestSnapshot.isEmpty, scheduled.isEmpty else {
+            return "opening an empty menu produced redundant work"
+        }
+        recent.setPresented(false)
+
+        // Count from the first accepted event even if no start marker was seen.
+        let first = FileChange(timestamp: now, path: "nested/file-1", operation: .copied)
+        emit(.fileChange(first), for: main)
+        guard publicationCount == 0, scheduled.isEmpty, recent.bufferedChanges.map(\.id) == [first.id] else {
+            return "closed menu published or lost the first accepted change"
+        }
+        recent.setPresented(true)
+        guard publicationCount == 1, latestSnapshot.map(\.id) == [first.id] else {
+            return "opening did not publish the first accepted change synchronously"
+        }
+        guard let firstDeadline = pending(main).fireDate else { return "first batch timer missing" }
+        let repeated = FileChange(timestamp: now, path: first.path, operation: .deleted)
+        clock = start + .milliseconds(10)
+        emit(.fileChange(repeated), for: other)
+        let otherDeadline = pending(other).fireDate
+        for index in 2...5 {
+            clock = start + .milliseconds(index * 30)
+            change("nested/file-\(index)", for: main)
+        }
+        let tiedChanges = recent.bufferedChanges.suffix(2)
+        guard publicationCount == 1, scheduled.count == 1,
+              scheduled[0].deadline == start + .milliseconds(250),
+              recent.bufferedChanges.count == 6,
+              recent.bufferedChanges.dropLast(2).map(\.path) == (2...5).reversed().map({ "nested/file-\($0)" }),
+              tiedChanges.map(\.id) == [repeated.id, first.id],
+              tiedChanges.map(\.timestamp) == [now, now],
+              tiedChanges.map(\.path) == [first.path, first.path],
+              tiedChanges.map(\.operation) == [.deleted, .copied],
+              tiedChanges.map(\.profileName) == [other.name, main.name] else {
+            return "sustained changes moved the deadline or lost repeated-path identity or order"
+        }
+        clock = start + .milliseconds(250)
+        scheduled[0].action()
+        guard publicationCount == 2, latestSnapshot == recent.bufferedChanges else {
+            return "quiet trailing flush did not deliver the six accepted changes"
+        }
+
+        clock = start + .milliseconds(600)
+        change("nested/file-6", for: main)
+        guard publicationCount == 3, scheduled.count == 1,
+              latestSnapshot.dropLast().map(\.path) == (2...6).reversed().map({ "nested/file-\($0)" }),
+              latestSnapshot.last?.id == repeated.id else {
+            return "late isolated change did not publish immediately and evict only the oldest event"
+        }
+
+        clock = start + .milliseconds(610)
+        change("nested/file-7", for: main)
+        guard scheduled.count == 2 else { return "dirty open menu did not schedule a flush" }
+        recent.setPresented(false)
+        guard scheduled[1].work.isCancelled else { return "close did not cancel its scheduled flush" }
+        change("nested/file-8", for: main)
+        guard publicationCount == 3, scheduled.count == 2 else {
+            return "closed menu scheduled or published a change"
+        }
+        recent.setPresented(true)
+        guard publicationCount == 4, latestSnapshot.first?.path == "nested/file-8" else {
+            return "reopening did not immediately deliver the closed-menu changes"
+        }
+        clock = start + .milliseconds(620)
+        change("nested/file-9", for: main)
+        guard scheduled.count == 3 else { return "reopened menu did not schedule its own flush" }
+        clock = start + .milliseconds(850)
+        scheduled[1].action()
+        change("nested/file-10", for: main)
+        guard publicationCount == 4, scheduled.count == 3, scheduled[2].deadline == start + .milliseconds(860) else {
+            return "stale callback published or cleared the reopened menu's pending flush"
+        }
+        clock = start + .milliseconds(860)
+        scheduled[2].action()
+        guard publicationCount == 5, latestSnapshot.first?.path == "nested/file-10" else {
+            return "reopened menu lost its trailing publication"
+        }
+        recent.setPresented(false)
+        recent.setPresented(true)
+        guard publicationCount == 5 else { return "identical reopen republished the snapshot" }
+        recent.setPresented(false)
+
+        for index in 11..<100_000 {
+            change("nested/file-\(index)", for: main)
+        }
+        let beforeLastChange = Date()
+        change("nested/file-100000", for: main)
+        change("nested/.DS_Store", for: main)
+        let largeBatch = pending(main)
+        guard manager.currentSyncChangeCounts[main.id] == 100_000, largeBatch.count == 100_000,
+              largeBatch.samples == ["nested/file-1", "nested/file-2", "nested/file-3"],
+              publicationCount == 5, scheduled.count == 3, largestSnapshot == 6,
+              recent.bufferedChanges.map(\.path) == (99_995...100_000).reversed().map({ "nested/file-\($0)" }),
+              let latestDeadline = largeBatch.fireDate, latestDeadline > firstDeadline,
+              latestDeadline.timeIntervalSince(beforeLastChange) >= 2, notices.isEmpty,
+              manager.currentSyncChangeCounts[other.id] == 1, pending(other).count == 1,
+              pending(other).fireDate == otherDeadline else {
+            return "continuous traffic lost a change, exceeded retention, or moved another profile's timer"
+        }
+
+        recent.setPresented(true)
+        guard publicationCount == 6, latestSnapshot == recent.bufferedChanges,
+              latestSnapshot.first?.path == "nested/file-100000" else {
+            return "final reopen did not deliver the newest six changes"
+        }
+        recent.setPresented(false)
+
+        emit(.syncCompleted, for: main)
+        guard notices.count == 1, notices.last?.body == "100000 files synced",
+              notices.last?.path == "/fixture/first/nested",
+              notices.last?.profileId == main.id.uuidString, notices.last?.title == "SyncTray: First",
+              manager.currentSyncChangeCounts[main.id] == nil, clean(main), pending(other).count == 1 else {
+            return "completion failed to flush exactly the active profile's large batch"
+        }
+
+        emit(.syncStarted, for: other)
+        guard manager.currentSyncChangeCounts[other.id] == 0, clean(other) else {
+            return "start did not reset count, samples, and timer"
+        }
+        for size in [1, 3, 4] {
+            for index in 1...size {
+                let operation: FileChange.Operation = index == 2 ? .deleted : .copied
+                let directory = index == 1 ? "first" : "later"
+                let root = index == 1 ? "/original" : "/changed"
+                notifications.notifyFileChange(
+                    FileChange(timestamp: now, path: "\(directory)/item-\(index)", operation: operation),
+                    profileId: main.id, syncDirectoryPath: root
+                )
+            }
+            let previous = notices.count
+            notifications.notifySyncCompleted(changesCount: 0, profileId: main.id, profileName: main.name,
+                                              syncDirectoryPath: "/completion")
+            let expected: String
+            switch size {
+            case 1: expected = "Copied: item-1"
+            case 3: expected = "Copied: item-1\nDeleted: item-2\nCopied: item-3"
+            default: expected = "4 files synced"
+            }
+            guard notices.count == previous + 1, notices.last?.body == expected,
+                  notices.last?.path == "/original/first", clean(main) else {
+                return "unexpected body, first directory, or timer after flushing \(size) changes"
+            }
+        }
+
+        // A mute applied mid-batch is honored when the run ends.
+        change("pending", for: other)
+        other.isMuted = true
+        store.profiles = [main, other]
+        change("muted", for: other)
+        guard manager.currentSyncChangeCounts[other.id] == 2, pending(other).count == 1 else {
+            return "mute affected the run count or enqueued a muted change"
+        }
+        let beforeMutedCompletion = notices.count
+        emit(.syncCompleted, for: other)
+        guard clean(other), manager.currentSyncChangeCounts[other.id] == nil,
+              notices.count == beforeMutedCompletion else { return "muted completion emitted a notice" }
+
+        change("timer/idle", for: main)
+        let timerDeadline = Date().addingTimeInterval(5)
+        while notices.count == beforeMutedCompletion && Date() < timerDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard notices.count == beforeMutedCompletion + 1, notices.last?.title == "SyncTray",
+              notices.last?.body == "Copied: idle", notices.last?.path == "/fixture/first/timer",
+              clean(main), manager.currentSyncChangeCounts[main.id] == 1 else {
+            return "idle debounce did not flush the batch independently of the run count"
+        }
+        let afterTimer = notices.count
+        emit(.syncCompleted, for: main)
+        guard notices.count == afterTimer else { return "completion repeated an already delivered batch" }
+
+        for error in ["all files were changed", "fixture disk I/O error"] {
+            change("failure/file", for: main)
+            emit(.syncFailed(exitCode: 1, message: error), for: main)
+            guard manager.currentSyncChangeCounts[main.id] == nil, pending(main).count == 1 else {
+                return "failure did not reset the run count while preserving the pending batch"
+            }
+            emit(.syncStarted, for: main)
+            guard clean(main) else { return "new run kept a failed run's pending batch" }
+        }
+
+        change("remove/me", for: main)
+        change("keep/count", for: other)
+        manager.startWatchingAllProfiles(profiles: [other])
+        guard manager.currentSyncChangeCounts[main.id] == nil, clean(main),
+              manager.currentSyncChangeCounts[other.id] == 1 else { return "removal leaked profile state" }
+        return nil
+    }
+
+    static func testDuplicateProfileStartup(store: ProfileStore, logPath: String) -> Bool {
+        let manager = SyncManager(testingWith: store)
+        guard store.enabledProfiles.count == 2, let profile = store.enabledProfiles.first else { return false }
+        manager.startWatchingAllProfiles(logPathForWatcher: { _ in logPath })
+        return manager.logWatchers.count == 1 && manager.logWatchers[profile.id]?.profileName == profile.name
+    }
+
+    /// Exercise the same poller consumption and publication with controlled ordering.
+    static func testExternalCompletionRace(store: ProfileStore, fixturePath: String) -> String? {
+        let manager = SyncManager(testingWith: store)
+        let first = SyncProfile(name: "S1 first", syncOnLocalChanges: false, isEnabled: true, isMuted: true)
+        let other = SyncProfile(name: "S1 second", syncOnLocalChanges: false, isEnabled: true, isMuted: true)
+        store.profiles = [first, other]
+        let id = first.id
+        func adopt(_ profile: SyncProfile) -> ExternalCompletion {
+            manager.profileStates[profile.id] = .syncing
+            manager.startPollingForSyncCompletion(profile: profile, pid: getpid())
+            return manager.externalCompletions[profile.id]!
+        }
+        func loggedStart() {
+            manager.processLogEvent(
+                ParsedLogEvent(timestamp: Date(), type: .syncStarted, rawLine: "Starting bisync"), profileId: id)
+        }
+
+        let queued = adopt(first)
+        let oldTimer = manager.syncCompletionPollers[id]
+        let second = adopt(other)
+        loggedStart()
+        guard oldTimer?.isCancelled == true, manager.syncCompletionPollers[id] == nil,
+              manager.externalCompletions[id] == nil, !manager.monitoringExternalSyncs.contains(id) else {
+            return "a genuine start failed to clear its former monitor"
+        }
+        let replacement = adopt(first)
+        manager.handleExternalSyncCompleted(profileId: id, completion: queued)
+        guard manager.externalCompletions[id] == replacement, manager.externalLookups[id] == nil,
+              manager.monitoringExternalSyncs.contains(id), manager.profileStates[id] == .syncing else {
+            return "the queued old callback reached the lookup or touched a replacement monitor"
+        }
+
+        let transitions: [(String, () -> Void)] = [
+            ("new run", loggedStart),
+            ("terminal event", {
+                manager.processLogEvent(ParsedLogEvent(timestamp: Date(), type: .syncCompleted,
+                                                       rawLine: "Bisync completed successfully"), profileId: id)
+            }),
+            ("disable", { manager.invalidateExternalCompletions(enabledLogPaths: [other.id: other.logPath]) }),
+            ("path change", {
+                manager.invalidateExternalCompletions(enabledLogPaths: [id: "moved", other.id: other.logPath])
+            }),
+            // Pause and abort invoke the same ownership transition before any process operations.
+            ("pause ownership", {
+                manager.advanceSyncRun(for: id)
+                manager.profileStates[id] = .paused
+            }),
+            ("abort ownership", {
+                manager.advanceSyncRun(for: id)
+                manager.abortingProfiles.insert(id)
+            }),
+        ]
+        for (label, transition) in transitions {
+            let pending = adopt(first)
+            guard manager.consumeExternalCompletion(profileId: id, completion: pending),
+                  !manager.monitoringExternalSyncs.contains(id), manager.syncCompletionPollers[id] == nil else {
+                return "valid poller was not consumed once"
+            }
+            let lookup = DispatchQueue.global(qos: .utility).sync {
+                Self.readLastError(fromLogAt: fixturePath)
+            }
+            guard lookup == "S1 completion fixture" else { return "fixture lookup failed" }
+            transition()
+            let state = manager.profileStates[id]
+            let error = manager.profileErrors[id]
+            let time = manager.lastSyncTime
+            manager.publishExternalSyncCompletion(lookup, profileId: id, completion: pending)
+            guard manager.profileStates[id] == state, manager.profileErrors[id] == error,
+                  manager.lastSyncTime == time, manager.externalCompletions[other.id] == second else {
+                return "stale lookup changed state after \(label)"
+            }
+        }
+        guard manager.consumeExternalCompletion(profileId: other.id, completion: second) else {
+            return "other profile lost its poller"
+        }
+        manager.publishExternalSyncCompletion(nil, profileId: other.id, completion: second)
+        return manager.profileStates[other.id] == .idle && manager.lastSyncTime != nil ? nil : "no-message fallback"
+    }
+    #endif
 
     deinit {
         configFileWatcher?.stop()
@@ -1405,12 +2128,25 @@ final class SyncManager: ObservableObject {
     /// Set the syncing state for a profile (used by views running direct resyncs)
     func setSyncing(for profileId: UUID, isSyncing: Bool) {
         if isSyncing {
+            advanceSyncRun(for: profileId)
             profileStates[profileId] = .syncing
             profileErrors[profileId] = nil
         } else {
             profileStates[profileId] = .idle
         }
         updateAggregateState()
+    }
+
+    /// Detail panels may settle an untracked run after the lock holder exits.
+    func resumedDetailCompletion(for profileId: UUID) -> () -> Void {
+        let generation = syncRunGenerations[profileId]
+        return { [weak self] in
+            guard let self, self.syncRunGenerations[profileId] == generation,
+                  self.profileStates[profileId] == .syncing, !self.isAborting(for: profileId),
+                  !self.monitoringExternalSyncs.contains(profileId),
+                  self.externalLookups[profileId] == nil else { return }
+            self.setSyncing(for: profileId, isSyncing: false)
+        }
     }
 
     /// Returns true if we're monitoring an externally-started sync for this profile
@@ -1508,6 +2244,7 @@ final class SyncManager: ObservableObject {
             exclusiveRunRegistry.end(token)
             return nil
         }
+        logWatchers[profile.id]?.captureAppLaunchBoundary()
         // A new run: an earlier abort's trailing suppression must not hide its failures.
         abortSuppressUntil[profile.id] = nil
         // Nor may the last run's failure: Force Sync and the editor's resync log no start
@@ -1542,6 +2279,7 @@ final class SyncManager: ObservableObject {
     /// Now — D6): the sync script takes its own atomic `noclobber` lock, so these
     /// paths only need to know whether it is safe to proceed, not a token to hold.
     func canStartRun(for profile: SyncProfile) -> Bool {
+        guard !isAborting(for: profile.id) else { return false }
         guard !exclusiveRunRegistry.isActive(profile.id) else { return false }
         let (runLock, sessionLock) = lockHolders(for: profile)
         if SyncRunLock.isLive(runLock, isAlive: SyncRunLock.processIsAlive) { return false }
@@ -2183,6 +2921,7 @@ final class SyncManager: ObservableObject {
     func pauseProfile(_ profileId: UUID) {
         guard let profile = profileStore.profile(for: profileId) else { return }
 
+        advanceSyncRun(for: profileId)
         pausedProfiles.insert(profileId)
 
         // Stop directory watcher for this profile
@@ -2254,10 +2993,6 @@ final class SyncManager: ObservableObject {
             }
             signalled = true
         }
-        // Stop any external-sync completion poller watching this profile.
-        syncCompletionPollers[profile.id]?.cancel()
-        syncCompletionPollers.removeValue(forKey: profile.id)
-        monitoringExternalSyncs.remove(profile.id)
         // Remove the lock file so the next run isn't blocked by a stale lock.
         try? FileManager.default.removeItem(atPath: profile.lockFilePath)
         return signalled
@@ -2415,8 +3150,7 @@ final class SyncManager: ObservableObject {
         // The startup poller for a run found already in progress would read the aborted
         // run's failure back out of the log and show it as an error; the abort owns the
         // run's ending from here on.
-        syncCompletionPollers[profile.id]?.cancel()
-        syncCompletionPollers.removeValue(forKey: profile.id)
+        advanceSyncRun(for: profile.id)
 
         SyncTraySettings.debugLog("Aborting sync for '\(profile.name)'")
         TelemetryService.shared.recordProfileLifecycleOperation(
@@ -2592,17 +3326,40 @@ final class SyncManager: ObservableObject {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
 
-        finishAbort(for: profile, outcome: outcome)
+        await finishAbort(for: profile, outcome: outcome)
     }
 
     /// Settle a profile after its abort: remove the run's leftover locks (stale-only), put
     /// the profile back at rest without an error, and close its telemetry span.
-    private func finishAbort(for profile: SyncProfile, outcome: String) {
+    private func finishAbort(
+        for profile: SyncProfile, outcome: String,
+        waitForLogRetry: () async throws -> Void = { try await Task.sleep(nanoseconds: 1_000_000_000) }
+    ) async {
         let profileId = profile.id
         // Handle every line the run wrote before it exited while the abort still counts as
         // in flight, so its "Bisync failed" / "context canceled" lines are read as the
         // abort's own — not left for the next file event to report as a failure.
-        logWatchers[profileId]?.readPendingLines()
+        let deadline = ContinuousClock.now + .seconds(3)
+        var retriesRemaining = 3
+        do {
+            try Task.checkCancellation()
+            while logWatchers[profileId]?.readPendingLines() == .retry {
+                guard retriesRemaining > 0, ContinuousClock.now < deadline else {
+                    logWatchers[profileId]?.deferAbortDrain()
+                    break
+                }
+                retriesRemaining -= 1
+                try await waitForLogRetry()
+                try Task.checkCancellation()
+                if ContinuousClock.now > deadline {
+                    logWatchers[profileId]?.deferAbortDrain()
+                    break
+                }
+            }
+        } catch {
+            // Transfer the unread boundary to the watcher before releasing abort ownership.
+            logWatchers[profileId]?.deferAbortDrain()
+        }
         abortTasks.removeValue(forKey: profileId)
         abortingProfiles.remove(profileId)
         abortPhases.removeValue(forKey: profileId)
@@ -2636,7 +3393,7 @@ final class SyncManager: ObservableObject {
         profileProgress[profileId] = nil
         profileErrors[profileId] = nil
         lastSeenErrorMessage[profileId] = nil
-        currentSyncChanges[profileId] = nil
+        currentSyncChangeCounts[profileId] = nil
         syncStartTimes[profileId] = nil
         checkPhaseStartTimes.removeValue(forKey: profileId)
         checkPhaseReported.remove(profileId)
@@ -2658,128 +3415,81 @@ final class SyncManager: ObservableObject {
         retryPendingExternalReinstallIfNeeded(for: profileId)
     }
 
-    /// Read the last error message from a log file
-    private func readLastErrorFromLog(_ logPath: String) -> String? {
-        Self.readLastError(fromLogAt: logPath)
-    }
-
-    /// `lastErrorInLog` of the log file at `logPath`; nil when it can't be read. Nonisolated so a
-    /// failed mount can read its profile's log off the main actor.
-    nonisolated static func readLastError(fromLogAt logPath: String, mountRun: Bool = false) -> String? {
-        guard FileManager.default.fileExists(atPath: logPath),
-              let data = FileManager.default.contents(atPath: logPath),
-              let content = String(data: data, encoding: .utf8) else {
+    /// Read the latest run's error from a fixed EOF on a utility queue.
+    nonisolated static func readLastError(
+        fromLogAt logPath: String, mountRun: Bool = false,
+        recordRead: @escaping (UInt64, Int) -> Void = { _, _ in }
+    ) -> String? {
+        do {
+            let reader = try LogFileReader(path: logPath, recordRead: recordRead)
+            var scanner = ErrorLogScanner(mountRun: mountRun)
+            try reader.reverse(reader.snapshot()) { scanner.consume($0) }
+            return scanner.result
+        } catch {
             return nil
         }
-        return lastErrorInLog(content, mountRun: mountRun)
     }
 
-    /// The error a log's latest run failed on, read backwards from its end — the first critical
-    /// error, else the most recent one, cleaned for display (`SyncLogPatterns.cleanErrorMessage`)
-    /// and cut at 300 characters; nil when the latest run succeeded or logged no error. Pure.
-    ///
-    /// A sync run (`mountRun == false`) counts errors only once its "failed with exit code" line
-    /// is found, and stops at the start line of the run that failed.
-    ///
-    /// A mount attempt (`mountRun == true`, `ConfigSelfTest` AC-TS10) stops at its own "Starting
-    /// mount" line whether or not it failed, so an earlier attempt's error — KeepAlive restarts a
-    /// failing mount over and over in the same log — is never reported as this one's. It counts
-    /// errors without waiting for an exit line, which an attempt the app gave up on while rclone
-    /// was still running (attach timeout) doesn't have yet; skips NOTICE lines (rclone's NFS
-    /// server announces itself at NOTICE on every start) and go-nfs's benign exclusive-create
-    /// error; and reports the script's VFS cache preflight refusal, which ends an attempt before
-    /// rclone runs, as the failure.
     nonisolated static func lastErrorInLog(_ content: String, mountRun: Bool = false) -> String? {
-        // Look for error lines in reverse order (most recent first)
-        let lines = content.components(separatedBy: .newlines).reversed()
-        var errorMessages: [String] = []
-        var criticalErrors: [String] = []  // Track critical/actionable errors separately
-        var foundFailedMarker = mountRun
+        var scanner = ErrorLogScanner(mountRun: mountRun)
+        for line in content.components(separatedBy: .newlines).reversed() {
+            if !scanner.consume(line) { break }
+        }
+        return scanner.result
+    }
 
-        for line in lines {
+    private struct ErrorLogScanner {
+        let mountRun: Bool
+        private var foundFailedMarker: Bool
+        private var ordinaryError: String?
+        private(set) var result: String?
+
+        init(mountRun: Bool) {
+            self.mountRun = mountRun
+            foundFailedMarker = mountRun
+        }
+
+        /// Feed newest first. False stops the walk at a decisive marker or error.
+        mutating func consume(_ line: String) -> Bool {
             if mountRun {
-                // The latest attempt's own start: nothing before it is this attempt's.
-                if SyncLogPatterns.isMountStarted(line) {
-                    break
-                }
+                if SyncLogPatterns.isMountStarted(line) { return false }
                 if SyncLogPatterns.isMountCacheUnwritable(line) {
-                    return line.trimmingCharacters(in: .whitespaces)
+                    result = line.trimmingCharacters(in: .whitespaces)
+                    return false
                 }
-                // NOTICE is informational on a mount — rclone's NFS server logs "NFS Server
-                // running at …" on every start. A mount's failures are logged at ERROR/CRITICAL.
-                if line.contains("\"level\":\"notice\"") {
-                    continue
-                }
-            } else if SyncLogPatterns.isSyncStarted(line) && foundFailedMarker {
-                // Stop when we hit a sync start marker (previous run)
-                break
+                if line.contains("\"level\":\"notice\"") { return true }
+            } else if foundFailedMarker && SyncLogPatterns.isSyncStarted(line) {
+                return false
             }
-
-            // If the most recent sync was successful, there's no error to show
             if SyncLogPatterns.isSyncCompleted(line) {
-                return nil
+                result = nil
+                return false
             }
-
-            // Mark that we found the failure point
             if SyncLogPatterns.isSyncFailed(line) {
                 foundFailedMarker = true
-                continue
+                return true
             }
+            guard foundFailedMarker, let raw = SyncLogPatterns.extractErrorMessage(from: line) else { return true }
+            let stripped = SyncLogPatterns.stripANSICodes(raw)
+            guard !SyncLogPatterns.isGenericAbortMessage(stripped),
+                  !SyncLogPatterns.isTransientAllFilesChangedError(stripped),
+                  !(mountRun && SyncLogPatterns.isBenignNFSExclusiveCreateNotice(stripped)) else { return true }
 
-            // Only collect errors after we found the failure marker
-            guard foundFailedMarker else { continue }
-
-            // Extract error message from line (supports CRITICAL and JSON formats)
-            guard let rawMsg = SyncLogPatterns.extractErrorMessage(from: line) else { continue }
-
-            // Clean up ANSI codes
-            var msg = SyncLogPatterns.stripANSICodes(rawMsg)
-
-            // Skip generic abort messages - they don't provide useful info
-            if SyncLogPatterns.isGenericAbortMessage(msg) {
-                continue
+            let message = SyncLogPatterns.cleanErrorMessage(stripped)
+            guard !message.isEmpty else { return true }
+            if SyncLogPatterns.isCriticalError(message) {
+                result = Self.display(message)
+                return false
             }
-
-            // Transient "all files were changed" error should not be shown
-            if SyncLogPatterns.isTransientAllFilesChangedError(msg) {
-                continue
-            }
-
-            // go-nfs logs this at ERROR for every O_EXCL create on a working Stream mount.
-            if mountRun && SyncLogPatterns.isBenignNFSExclusiveCreateNotice(msg) {
-                continue
-            }
-
-            // Clean up error message prefixes
-            msg = SyncLogPatterns.cleanErrorMessage(msg)
-
-            guard !msg.isEmpty else { continue }
-
-            // Track critical/actionable errors separately (they're more useful to show)
-            if SyncLogPatterns.isCriticalError(msg) && !criticalErrors.contains(msg) {
-                criticalErrors.append(msg)
-            } else if !errorMessages.contains(msg) {
-                errorMessages.append(msg)
-            }
-
-            // Stop after finding enough errors
-            if criticalErrors.count >= 1 || errorMessages.count >= 2 {
-                break
-            }
+            if let ordinaryError { return ordinaryError == message }
+            ordinaryError = message
+            result = Self.display(message)
+            return true
         }
 
-        // Prefer critical errors over general errors
-        let bestError = criticalErrors.first ?? errorMessages.first
-
-        if let error = bestError {
-            // Truncate if too long
-            if error.count > 300 {
-                return String(error.prefix(300)) + "..."
-            }
-            return error
+        private static func display(_ error: String) -> String {
+            error.count > 300 ? String(error.prefix(300)) + "..." : error
         }
-
-        return nil
     }
 
     // MARK: - Private Methods
@@ -2809,7 +3519,6 @@ final class SyncManager: ObservableObject {
         for profile in profileStore.enabledProfiles where !profile.isMountMode {
             if let pid = detectRunningSyncPID(for: profile) {
                 profileStates[profile.id] = .syncing
-                monitoringExternalSyncs.insert(profile.id)
                 startPollingForSyncCompletion(profile: profile, pid: pid)
                 resumedCount += 1
             }
@@ -2824,44 +3533,82 @@ final class SyncManager: ObservableObject {
         updateAggregateState()
     }
 
-    /// Poll until the sync process exits
+    private struct ExternalCompletion: Equatable {
+        let token = UUID()
+        let generation: UUID?
+        let logPath: String
+    }
+
+    /// Poll until the sync process exits.
     private func startPollingForSyncCompletion(profile: SyncProfile, pid: Int32) {
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + 3, repeating: 3.0)
 
         let profileId = profile.id
         let lockPath = profile.lockFilePath
+        let completion = ExternalCompletion(generation: syncRunGenerations[profileId], logPath: profile.logPath)
 
         timer.setEventHandler { [weak self] in
-            // Check if process exited or lock file removed
             if kill(pid, 0) != 0 || !FileManager.default.fileExists(atPath: lockPath) {
                 timer.cancel()
-                DispatchQueue.main.async {
-                    self?.handleExternalSyncCompleted(profileId: profileId)
-                }
+                DispatchQueue.main.async { self?.handleExternalSyncCompleted(profileId: profileId, completion: completion) }
             }
         }
 
-        syncCompletionPollers[profile.id] = timer
+        syncCompletionPollers[profileId]?.cancel()
+        syncCompletionPollers[profileId] = timer
+        externalCompletions[profileId] = completion
+        monitoringExternalSyncs.insert(profileId)
         timer.resume()
     }
 
-    /// Handle when an externally-monitored sync completes
-    private func handleExternalSyncCompleted(profileId: UUID) {
-        syncCompletionPollers[profileId]?.cancel()
-        syncCompletionPollers.removeValue(forKey: profileId)
+    private func clearExternalCompletion(for profileId: UUID) {
+        syncCompletionPollers.removeValue(forKey: profileId)?.cancel()
+        externalCompletions[profileId] = nil
         monitoringExternalSyncs.remove(profileId)
+    }
 
-        // Determine success/failure from log
-        if let profile = profileStore.profile(for: profileId),
-           let error = readLastErrorFromLog(profile.logPath) {
+    private func advanceSyncRun(for profileId: UUID) {
+        syncRunGenerations[profileId] = UUID()
+        externalLookups[profileId] = nil
+        clearExternalCompletion(for: profileId)
+    }
+
+    private func handleExternalSyncCompleted(profileId: UUID, completion: ExternalCompletion) {
+        guard consumeExternalCompletion(profileId: profileId, completion: completion) else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let error = Self.readLastError(fromLogAt: completion.logPath)
+            DispatchQueue.main.async {
+                self?.publishExternalSyncCompletion(error, profileId: profileId, completion: completion)
+            }
+        }
+    }
+
+    private func consumeExternalCompletion(profileId: UUID, completion: ExternalCompletion) -> Bool {
+        guard externalCompletions[profileId] == completion,
+              syncRunGenerations[profileId] == completion.generation,
+              monitoringExternalSyncs.contains(profileId) else { return false }
+
+        clearExternalCompletion(for: profileId)
+        externalLookups[profileId] = completion
+        return true
+    }
+
+    private func publishExternalSyncCompletion(_ error: String?, profileId: UUID, completion: ExternalCompletion) {
+        guard syncRunGenerations[profileId] == completion.generation,
+              externalLookups[profileId] == completion else { return }
+        externalLookups[profileId] = nil
+        guard let profile = profileStore.profile(for: profileId), profile.isEnabled,
+              profile.logPath == completion.logPath, profileStates[profileId] == .syncing,
+              !isAborting(for: profileId) else { return }
+
+        if let error {
             profileStates[profileId] = .error("Sync failed")
             profileErrors[profileId] = error
         } else {
             profileStates[profileId] = .idle
             lastSyncTime = Date()
         }
-
         updateAggregateState()
     }
 
@@ -2963,10 +3710,37 @@ final class SyncManager: ObservableObject {
             .store(in: &cancellables)
     }
 
-    private func startWatchingAllProfiles(profiles: [SyncProfile]? = nil) {
-        let enabledProfiles = (profiles ?? profileStore.profiles).filter { $0.isEnabled }
-        let enabledProfileIds = Set(enabledProfiles.map { $0.id })
+    private func invalidateExternalCompletions(enabledLogPaths: [UUID: String]) {
+        for (id, completion) in externalCompletions where enabledLogPaths[id] != completion.logPath {
+            advanceSyncRun(for: id)
+        }
+        for (id, completion) in externalLookups where enabledLogPaths[id] != completion.logPath {
+            advanceSyncRun(for: id)
+        }
+    }
+
+    private func startWatchingAllProfiles(
+        profiles: [SyncProfile]? = nil, logPathForWatcher: (SyncProfile) -> String = { $0.logPath }
+    ) {
+        let profiles = profiles ?? profileStore.profiles
+        let remaining = Set(profiles.map(\.id))
+        for id in currentSyncChangeCounts.keys where !remaining.contains(id) {
+            currentSyncChangeCounts[id] = nil
+        }
+        notificationService.removeState(forProfilesOutside: remaining)
+
+        // Disk profiles are sorted by filename and can include copies with the same UUID.
+        var enabledProfileIds: Set<UUID> = []
+        let enabledProfiles = profiles.filter {
+            $0.isEnabled && enabledProfileIds.insert($0.id).inserted
+        }
         let watchedProfileIds = Set(enabledProfiles.filter { $0.syncOnLocalChanges && !$0.isMountMode }.map { $0.id })
+
+        let enabledLogPaths = Dictionary(uniqueKeysWithValues: enabledProfiles.map { ($0.id, $0.logPath) })
+        invalidateExternalCompletions(enabledLogPaths: enabledLogPaths)
+        for id in syncRunGenerations.keys where !enabledProfileIds.contains(id) {
+            syncRunGenerations[id] = nil
+        }
 
         // Remove watchers for profiles that are no longer enabled
         // (Don't touch watchers for profiles that are still enabled - avoids interrupting active syncs)
@@ -2982,7 +3756,7 @@ final class SyncManager: ObservableObject {
         // Add watchers only for profiles that don't already have them
         for profile in enabledProfiles {
             if logWatchers[profile.id] == nil {
-                startWatching(profile: profile)
+                startWatching(profile: profile, logPath: logPathForWatcher(profile))
             }
             // Skip directory watching for mount mode profiles (no need to watch - files stream on-demand)
             if directoryWatchers[profile.id] == nil && !profile.isMountMode && profile.syncOnLocalChanges {
@@ -2991,9 +3765,10 @@ final class SyncManager: ObservableObject {
         }
     }
 
-    private func startWatching(profile: SyncProfile) {
-        let watcher = LogWatcher(logPath: profile.logPath)
+    private func startWatching(profile: SyncProfile, logPath: String? = nil) {
+        let watcher = LogWatcher(logPath: logPath ?? profile.logPath)
         watcher.profileName = profile.name
+        watcher.profileID = profile.id
         watcher.delegate = self
         watcher.startWatching()
         logWatchers[profile.id] = watcher
@@ -3095,6 +3870,7 @@ final class SyncManager: ObservableObject {
     }
 
     private func stopWatching(profileId: UUID) {
+        advanceSyncRun(for: profileId)
         logWatchers[profileId]?.stopWatching()
         logWatchers.removeValue(forKey: profileId)
 
@@ -3256,6 +4032,13 @@ final class SyncManager: ObservableObject {
         updateAggregateState()
     }
 
+    private func launchSyncWriter<T>(for profileId: UUID, _ launch: () throws -> T) rethrows -> T {
+        logWatchers[profileId]?.captureAppLaunchBoundary()
+        // A new app-driven run's failure belongs to that run.
+        abortSuppressUntil[profileId] = nil
+        return try launch()
+    }
+
     private func runSyncScript(for profile: SyncProfile, trigger: String = "manual") async {
         // Never start a run while an abort is still stopping the last one — the abort's
         // monitor would stop this run too.
@@ -3319,13 +4102,10 @@ final class SyncManager: ObservableObject {
         // the schedule comes back together with the restart instead of staying off until
         // the next Save. If the agent is already loaded (a Save reinstalled it meanwhile),
         // run the script as usual.
-        // A new run, started after the abort finished: its failures are its own again.
-        abortSuppressUntil[profile.id] = nil
-
         let restoreDeferredAgent = agentLoadDeferredByAbort.remove(profile.id) != nil
             && !setupService.isLoaded(profile: profile)
         if restoreDeferredAgent && profile.syncOnLocalChanges {
-            if setupService.loadAgent(for: profile) { return }
+            if launchSyncWriter(for: profile.id, { setupService.loadAgent(for: profile) }) { return }
             agentLoadDeferredByAbort.insert(profile.id)
         }
         // For schedule-only, load AFTER the explicit manual attempt. RunAtLoad
@@ -3348,7 +4128,7 @@ final class SyncManager: ObservableObject {
                     continuation.resume()
                 }
                 do {
-                    try process.run()
+                    try launchSyncWriter(for: profile.id) { try process.run() }
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -3374,6 +4154,7 @@ final class SyncManager: ObservableObject {
                 break
             }
             // A genuinely new run: whatever an earlier abort left suppressed no longer applies.
+            advanceSyncRun(for: profileId)
             abortSuppressUntil[profileId] = nil
             profileStates[profileId] = .syncing
             profileErrors[profileId] = nil  // Clear previous error on new sync
@@ -3389,7 +4170,7 @@ final class SyncManager: ObservableObject {
             }
             lastCheckSyncMismatch[profileId] = nil
             profileProgress[profileId] = nil  // Reset progress for new sync
-            currentSyncChanges[profileId] = []
+            currentSyncChangeCounts[profileId] = 0
             syncStartTimes[profileId] = Date()  // Record start time for duration tracking
             checkPhaseStartTimes.removeValue(forKey: profileId)  // Reset check phase tracking
             checkPhaseReported.remove(profileId)
@@ -3408,6 +4189,7 @@ final class SyncManager: ObservableObject {
             )
 
         case .syncCompleted:
+            advanceSyncRun(for: profileId)
             profileStates[profileId] = .idle
             profileErrors[profileId] = nil  // Clear error on success
             lastSeenErrorMessage[profileId] = nil
@@ -3439,7 +4221,7 @@ final class SyncManager: ObservableObject {
                 autoFixRecurrences[profileId] = nil
                 autoFixGaveUpRecurring.remove(profileId)
             }
-            let changesCount = currentSyncChanges[profileId]?.count ?? 0
+            let changesCount = currentSyncChangeCounts[profileId] ?? 0
             // Report telemetry for successful sync
             let completedDuration = syncStartTimes[profileId].map { Date().timeIntervalSince($0) } ?? 0
             syncStartTimes[profileId] = nil
@@ -3461,7 +4243,7 @@ final class SyncManager: ObservableObject {
                 // Still clean up pending state even when muted
                 notificationService.clearPendingChanges(for: profileId)
             }
-            currentSyncChanges[profileId] = nil
+            currentSyncChangeCounts[profileId] = nil
             // The run just ended — apply any reinstall an external edit deferred while
             // it was live (review finding).
             retryPendingExternalReinstallIfNeeded(for: profileId)
@@ -3481,7 +4263,7 @@ final class SyncManager: ObservableObject {
                 SyncTraySettings.debugLog("Ignoring syncFailed (exit \(exitCode)) for '\(profileName)': the run was aborted or paused")
                 profileProgress[profileId] = nil
                 lastSeenErrorMessage[profileId] = nil
-                currentSyncChanges[profileId] = nil
+                currentSyncChangeCounts[profileId] = nil
                 syncStartTimes[profileId] = nil
                 logWatchers[profileId]?.setActivelySyncing(false)
                 // A failure the run recorded before the stop (held for its exit code) gets the
@@ -3526,13 +4308,14 @@ final class SyncManager: ObservableObject {
                 }
             }
 
+            advanceSyncRun(for: profileId)
             if let msg = errorToCheck, SyncLogPatterns.isTransientAllFilesChangedError(msg) {
                 // Transient "all files were changed" - just clear state, don't show error
                 profileProgress[profileId] = nil
                 lastSeenErrorMessage[profileId] = nil
                 syncStartTimes[profileId] = nil
                 logWatchers[profileId]?.setActivelySyncing(false)  // Reduce polling frequency
-                currentSyncChanges[profileId] = nil  // Only clear this profile's changes
+                currentSyncChangeCounts[profileId] = nil  // Only clear this profile's changes
                 // Reset to idle since this isn't a real error
                 profileStates[profileId] = .idle
                 // The run just ended (cosmetic non-error) — apply any deferred reinstall.
@@ -3602,7 +4385,7 @@ final class SyncManager: ObservableObject {
                 profileName: profileName,
                 mode: profile?.syncMode ?? .bisync,
                 duration: failedDuration,
-                filesChanged: currentSyncChanges[profileId]?.count ?? 0,
+                filesChanged: currentSyncChangeCounts[profileId] ?? 0,
                 exitCode: statedExitCode,
                 errorMessage: profileErrors[profileId] ?? message,
                 localSyncPath: profile?.localSyncPath
@@ -3651,7 +4434,7 @@ final class SyncManager: ObservableObject {
                     profileName: profile?.name
                 )
             }
-            currentSyncChanges[profileId] = nil
+            currentSyncChangeCounts[profileId] = nil
 
             // The backoff counter (autoFixAttempts) and suppression (autoFixSuppressed) still
             // apply unchanged. The exclusive-run registry is not touched here (D1) — only the
@@ -3764,6 +4547,7 @@ final class SyncManager: ObservableObject {
             }
 
         case .syncSkipped(let reason):
+            advanceSyncRun(for: profileId)
             // A scheduled run exited early without syncing (remote failed the
             // pre-flight reachability check). "Starting bisync" already set the
             // profile to `.syncing` and opened a telemetry span; close both here
@@ -3794,11 +4578,8 @@ final class SyncManager: ObservableObject {
         case .fileChange(var change):
             guard !change.isMacMetadata else { break }
             change.profileName = profileName
-            if currentSyncChanges[profileId] == nil {
-                currentSyncChanges[profileId] = []
-            }
-            currentSyncChanges[profileId]?.append(change)
-            addRecentChange(change)
+            currentSyncChangeCounts[profileId, default: 0] += 1
+            recentChanges.accept(change)
             TelemetryService.shared.recordFileOperation(
                 profileName: profileName,
                 operation: change.operation.rawValue,
@@ -3860,13 +4641,6 @@ final class SyncManager: ObservableObject {
         }
 
         updateAggregateState()
-    }
-
-    private func addRecentChange(_ change: FileChange) {
-        recentChanges.insert(change, at: 0)
-        if recentChanges.count > maxRecentChanges {
-            recentChanges = Array(recentChanges.prefix(maxRecentChanges))
-        }
     }
 
     // MARK: - FinderSync IPC
@@ -6190,42 +6964,15 @@ final class SyncManager: ObservableObject {
         }
     }
 
-    /// Find which profile a log watcher belongs to
-    private func profileId(for watcher: LogWatcher) -> UUID? {
-        for (id, w) in logWatchers {
-            if w === watcher {
-                return id
-            }
-        }
-        return nil
-    }
+
 }
 
 // MARK: - LogWatcherDelegate
 
 extension SyncManager: LogWatcherDelegate {
-    nonisolated func logWatcher(_ watcher: LogWatcher, didReceiveNewLines lines: [String]) {
-        // Process synchronously when already on main thread for immediate state updates
-        // This fixes the race condition where UI renders before state is updated
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                processLogLinesForWatcher(watcher, lines: lines)
-            }
-        } else {
-            Task { @MainActor in
-                self.processLogLinesForWatcher(watcher, lines: lines)
-            }
-        }
-    }
-
-    /// Process log lines for a watcher (must be called on main actor)
-    private func processLogLinesForWatcher(_ watcher: LogWatcher, lines: [String]) {
-        guard let profileId = profileId(for: watcher) else { return }
-
-        for line in lines {
-            if let event = logParser.parse(line: line) {
-                processLogEvent(event, profileId: profileId)
-            }
-        }
+    func logWatcher(_ watcher: LogWatcher, didReceive record: LogWatcher.Record) {
+        guard let event = record.event, let profileId = watcher.profileID,
+              logWatchers[profileId] === watcher else { return }
+        processLogEvent(event, profileId: profileId)
     }
 }

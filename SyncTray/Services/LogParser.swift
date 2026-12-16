@@ -1,7 +1,7 @@
 import Foundation
 
-struct ParsedLogEvent {
-    enum EventType {
+struct ParsedLogEvent: Sendable {
+    enum EventType: Sendable {
         case syncStarted
         case syncCompleted
         case syncFailed(exitCode: Int, message: String?)
@@ -29,6 +29,14 @@ final class LogParser {
         return formatter
     }()
 
+    private let fractionalDateFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private let internetDateFormatter = ISO8601DateFormatter()
+    private let plainTextPattern = try? NSRegularExpression(pattern: #"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) - (.+)$"#)
+
     // Regex to strip ANSI escape codes
     private let ansiPattern = try? NSRegularExpression(pattern: #"\u001B\[[0-9;]*[A-Za-z]"#)
 
@@ -45,7 +53,7 @@ final class LogParser {
     }
 
     private func stripANSI(_ text: String) -> String {
-        guard let pattern = ansiPattern else { return text }
+        guard text.utf8.contains(27), let pattern = ansiPattern else { return text }
         let range = NSRange(text.startIndex..., in: text)
         return pattern.stringByReplacingMatches(in: text, range: range, withTemplate: "")
     }
@@ -59,12 +67,14 @@ final class LogParser {
             return nil
         }
 
-        let timestamp = entry.date ?? Date()
+        let timestamp = fractionalDateFormatter.date(from: entry.time)
+            ?? internetDateFormatter.date(from: entry.time) ?? Date()
+        let msg = stripANSI(entry.msg)
 
         // Check for file operations. Safe ahead of the error branch below: `fileChange` is
         // nil for every error/critical line (`RcloneLogEntry.isErrorLevel`), so a "Failed to
         // copy: …" line naming a file falls through to `.errorMessage`.
-        if let fileChange = entry.fileChange {
+        if let fileChange = entry.fileChange(cleanMessage: msg, timestamp: timestamp) {
             return ParsedLogEvent(
                 timestamp: timestamp,
                 type: .fileChange(fileChange),
@@ -80,9 +90,6 @@ final class LogParser {
                 rawLine: line
             )
         }
-
-        // Check message for sync events (in JSON format)
-        let msg = stripANSI(entry.msg)
 
         // Capture error messages from rclone (error or critical level)
         if entry.isErrorLevel {
@@ -141,8 +148,7 @@ final class LogParser {
 
     private func parsePlainTextLine(_ line: String) -> ParsedLogEvent? {
         // Parse timestamp: "2026-02-14 10:30:00 - Message"
-        let pattern = #"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) - (.+)$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
+        guard let regex = plainTextPattern,
               let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) else {
             return nil
         }
