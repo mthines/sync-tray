@@ -472,7 +472,9 @@ private final class WatcherReader: @unchecked Sendable {
     }
 
     private func openReader(readReplacementBoundary: Bool = false) throws -> LogFileReader.Snapshot {
-        let reader = try LogFileReader(path: logPath, recordRead: recordRead)
+        let reader = try LogFileReader(path: logPath, recordRead: recordRead, onRecordDropped: { [weak self] in
+            self?.onRecovery?("record_dropped", nil)
+        })
         let snapshot = try reader.snapshot()
         if let previous = observed, previous.device == snapshot.device && previous.inode == snapshot.inode {
             if snapshot.size < previous.size { resetFraming(reader) }

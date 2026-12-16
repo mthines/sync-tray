@@ -10585,7 +10585,8 @@ enum ConfigSelfTest {
             boundaryBytes.append(contentsOf: [10, 255, 10, 10])
             boundaryBytes.append(Data((partial + "\n" + deletion + "\n").utf8))
             try boundaryBytes.write(to: file, options: .atomic)
-            reader = try LogFileReader(path: file.path)
+            var droppedRecords = 0
+            reader = try LogFileReader(path: file.path, onRecordDropped: { droppedRecords += 1 })
             var framer = reader.makeFramer(skipsFragment: false)
             var emitted: [String] = []
             for offset in stride(from: 0, to: boundaryBytes.count, by: LogFileReader.chunkSize) {
@@ -10596,6 +10597,9 @@ enum ConfigSelfTest {
             guard emitted.map({ $0.utf8.count }) == [cap, partial.utf8.count, deletion.utf8.count],
                   Array(emitted.dropFirst()) == [partial, deletion] else {
                 return report(name, slug, false, "(exact-cap, malformed, and oversized recovery)")
+            }
+            guard droppedRecords == 2 else {
+                return report(name, slug, false, "(each oversized and malformed record must report a drop)")
             }
             return report(name, slug, true)
         } catch {

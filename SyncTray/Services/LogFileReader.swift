@@ -19,12 +19,16 @@ final class LogFileReader {
 
     private let handle: FileHandle
     private let recordRead: (UInt64, Int) throws -> Void
-    private let diagnostics = Diagnostics()
+    private let diagnostics: Diagnostics
     var descriptor: Int32 { handle.fileDescriptor }
 
-    init(path: String, recordRead: @escaping (UInt64, Int) throws -> Void = { _, _ in }) throws {
+    init(
+        path: String, recordRead: @escaping (UInt64, Int) throws -> Void = { _, _ in },
+        onRecordDropped: @escaping () -> Void = {}
+    ) throws {
         handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
         self.recordRead = recordRead
+        diagnostics = Diagnostics(onRecordDropped: onRecordDropped)
         _ = try snapshot()
     }
 
@@ -116,9 +120,16 @@ final class LogFileReader {
     }
 
     fileprivate final class Diagnostics {
+        private let onRecordDropped: () -> Void
         private var lastWarning: TimeInterval?
 
-        func warn() {
+        init(onRecordDropped: @escaping () -> Void) {
+            self.onRecordDropped = onRecordDropped
+        }
+
+        func recordDrop() {
+            // Count every drop; only the local warning is rate-limited here.
+            onRecordDropped()
             let now = ProcessInfo.processInfo.systemUptime
             if let lastWarning, now - lastWarning < 60 { return }
             lastWarning = now
@@ -141,7 +152,7 @@ final class LogFileReader {
             guard segment.count <= LogFileReader.recordLimit - bytes.count else {
                 bytes.removeAll()
                 discarding = true
-                diagnostics.warn()
+                diagnostics.recordDrop()
                 return
             }
             bytes.append(contentsOf: segment)
@@ -168,7 +179,7 @@ final class LogFileReader {
             }
             if stripCR && bytes.last == 13 { bytes.removeLast() }
             let line = String(bytes: bytes, encoding: .utf8)
-            if line == nil { diagnostics.warn() }
+            if line == nil { diagnostics.recordDrop() }
             return line
         }
     }

@@ -2089,7 +2089,7 @@ final class TelemetryService {
     ///   the watcher fell, which is the number that distinguishes a benign catch-up
     ///   from a watcher that cannot keep up with its writer.
     func recordLogWatcherRecovery(
-        reason: String,     // "file_replaced", "missed_bytes", "polling_error"
+        reason: String,     // "file_replaced", "missed_bytes", "polling_error", "record_dropped"
         profileName: String,
         missedBytes: UInt64 = 0
     ) {
@@ -3971,4 +3971,3 @@ enum RemoteBackendType {
         return (bucket(primaryRaw), bucket(fallbackRaw))
     }
 }
-
