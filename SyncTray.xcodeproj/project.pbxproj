@@ -467,10 +467,10 @@
 			files = (
 			);
 			inputFileListPaths = (
+				"$(PROJECT_TEMP_DIR)/SyncTray-GitMetadataInputs.xcfilelist",
 			);
 			inputPaths = (
 				"$(SRCROOT)/SyncTray/Info.plist",
-				"$(SRCROOT)/.git",
 			);
 			name = "Embed Git Metadata";
 			outputFileListPaths = (
@@ -480,7 +480,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "# Prepare provenance before ProcessInfoPlistFile, without editing the signed product.\n# The declared .git input supports both ordinary clones and linked worktrees.\nset -e\nPLIST=\"${SCRIPT_OUTPUT_FILE_0}\"\ncp \"${SCRIPT_INPUT_FILE_0}\" \"$PLIST\"\n\nplist_set() {\n  /usr/libexec/PlistBuddy -c \"Set :$1 $2\" \"$PLIST\" 2>/dev/null \\\n    || /usr/libexec/PlistBuddy -c \"Add :$1 string $2\" \"$PLIST\"\n}\n\nSHA=$(git -C \"${SRCROOT}\" rev-parse --short HEAD)\nplist_set GitCommitSHA \"$SHA\"\nSHA_FULL=$(git -C \"${SRCROOT}\" rev-parse HEAD)\nplist_set GitCommitSHAFull \"$SHA_FULL\"\n\n# Strip embedded credentials and normalise SSH/HTTP origins for telemetry.\nREMOTE=$(git -C \"${SRCROOT}\" remote get-url origin 2>/dev/null || true)\nREMOTE=$(printf '%s' \"$REMOTE\" | sed -E \\\n  -e 's#^git@([^:]+):#https://\\1/#' \\\n  -e 's#^([a-zA-Z]+)://[^/@]*@#\\1://#' \\\n  -e 's#^ssh://#https://#' \\\n  -e 's#^http://#https://#' \\\n  -e 's#\\.git$##')\nplist_set VCSRepositoryURL \"$REMOTE\"\n";
+			shellScript = "# Prepare provenance before ProcessInfoPlistFile, without editing the signed product.\n# The scheme pre-action declares Git files for clones and linked worktrees.\nset -e\nPLIST=\"${SCRIPT_OUTPUT_FILE_0}\"\ncp \"${SCRIPT_INPUT_FILE_0}\" \"$PLIST\"\n\nplist_set() {\n  /usr/libexec/PlistBuddy -c \"Set :$1 $2\" \"$PLIST\" 2>/dev/null \\\n    || /usr/libexec/PlistBuddy -c \"Add :$1 string $2\" \"$PLIST\"\n}\n\nSHA=$(git -C \"${SRCROOT}\" rev-parse --short HEAD)\nplist_set GitCommitSHA \"$SHA\"\nSHA_FULL=$(git -C \"${SRCROOT}\" rev-parse HEAD)\nplist_set GitCommitSHAFull \"$SHA_FULL\"\n\n# Strip embedded credentials and normalise SSH/HTTP origins for telemetry.\nREMOTE=$(git -C \"${SRCROOT}\" remote get-url origin 2>/dev/null || true)\nREMOTE=$(printf '%s' \"$REMOTE\" | sed -E \\\n  -e 's#^git@([^:]+):#https://\\1/#' \\\n  -e 's#^([a-zA-Z]+)://[^/@]*@#\\1://#' \\\n  -e 's#^ssh://#https://#' \\\n  -e 's#^http://#https://#' \\\n  -e 's#\\.git$##')\nplist_set VCSRepositoryURL \"$REMOTE\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
