@@ -1922,9 +1922,14 @@ has exited.
   then does it call `SyncRunLock.removeStaleLocks` (stale-only), for a run SIGKILL stopped
   before its own EXIT trap / session-lock release. It never deletes a lock itself. If it gives
   up (130 s) with the run still live, the state, errors and log lines are left alone.
-- **Not a failure.** Before the abort stops counting as in flight, `finishAbort` reads the
-  log to its end (`LogWatcher.readPendingLines`), so the run's last lines are handled as the
-  abort's. `wasRunAborted(for:)` — true while the abort is in flight and for
+- **Not a failure.** Before releasing abort ownership, `finishAbort` attempts to drain the
+  captured log EOF (`LogWatcher.readPendingLines`) under abort suppression. A failed read
+  gets at most three one-second retries within a three-second budget. Exhaustion or task
+  cancellation calls `deferAbortDrain` before releasing ownership: the watcher retains the
+  aborted run's EOF as a skip boundary for ordinary recovery, rather than replaying its
+  unread records after suppression expires. An app-started run captures its own launch
+  boundary so recovery preserves that run's later events; replacement or truncation
+  invalidates the old file boundary. `wasRunAborted(for:)` — true while the abort is in flight and for
   `SyncAbort.trailingSuppression` (30 s) after, as a backstop — makes `.syncFailed` and
   `.errorMessage` drop the aborted run's lines (no error banner, no notification, no auto-fix
   `--resync`), drops `.stats` lines once the abort has finished and no run is live (while it
@@ -1963,7 +1968,9 @@ has exited.
   stopped initial sync exactly as above.
 Covered by `ConfigSelfTest` AC-AB1 (process targets and run-root identity, incl. reused-PID and
 no-table refusals), AC-AB2 (escalation, signals, orphans, completion), AC-AB3 (run-end
-suppression) and AC-AB4 (source pins: no pause/agent unload/direct lock delete in `abortSync`,
+suppression), AC-LM10 (captured-EOF drain and transient read retry under abort ownership),
+AC-LM12 (bounded retry/cancellation hand-off, missing paths, external restarts, and direct
+runs across replacement or truncation), and AC-AB4 (source pins: no pause/agent unload/direct lock delete in `abortSync`,
 stale-only cleanup, completion-gated finish with the log read first, no new run while
 aborting, the `.syncFailed` abort branch ahead of auto-fix, and the card's Pause → Abort swap).
 
