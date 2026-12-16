@@ -2084,12 +2084,15 @@ final class TelemetryService {
     /// episode (see `RecoveryEpisode`): the first event emits immediately, the rest are
     /// folded into one summary emitted once the episode goes quiet.
     ///
+    /// - Parameter reason: `file_replaced`, `missed_bytes`, `polling_error`,
+    ///   `read_error` (a failed read), `abort_deferred` (bounded abort drain handed
+    ///   back to the watcher), or `record_dropped` (oversized or invalid UTF-8).
     /// - Parameter missedBytes: Bytes the watcher had to catch up on, for the
     ///   `missed_bytes` reason. Carried so the summary can answer *how far behind*
     ///   the watcher fell, which is the number that distinguishes a benign catch-up
     ///   from a watcher that cannot keep up with its writer.
     func recordLogWatcherRecovery(
-        reason: String,     // "file_replaced", "missed_bytes", "polling_error", "record_dropped"
+        reason: String,
         profileName: String,
         missedBytes: UInt64 = 0
     ) {

@@ -721,7 +721,7 @@ private final class WatcherReader: @unchecked Sendable {
         // The retained snapshot is now a skip boundary for ordinary recovery.
         abortEpoch = nil
         discardAbortedRecords = true
-        recover(reason: "read_error")
+        recover(reason: "abort_deferred")
     }
 
     func captureAppLaunchBoundary() -> Bool {
