@@ -615,9 +615,13 @@ private final class WatcherReader: @unchecked Sendable {
             }
             if startupSnapshot != nil {
                 let history = try readStartupContext()
-                if observeFramedRecords, !recoveredStartup, !history.isEmpty, let framer {
-                    stage(records: history.map { LogWatcher.Record(line: $0, event: nil) },
-                          end: cursor, framing: framer, snapshot: snapshot)
+                if !recoveredStartup, !history.isEmpty, let framer {
+                    let records = history.compactMap { line -> LogWatcher.Record? in
+                        let event = parser.parse(line: line)
+                        guard event != nil || observeFramedRecords else { return nil }
+                        return LogWatcher.Record(line: observeFramedRecords ? line : "", event: event)
+                    }
+                    stage(records: records, end: cursor, framing: framer, snapshot: snapshot)
                 } else {
                     scheduleDrain()
                 }

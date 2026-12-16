@@ -204,6 +204,7 @@ enum ConfigSelfTest {
             testWatcherShrinkRegrowth,
             testWatcherRotationGap,
             testBoundedLogWatcher,
+            testLogWatcherStartupHistory,
             testLogWatcherRecovery,
             testLogWatcherAbortDrain,
             testLogWatcherAbortAbandon,
@@ -11372,6 +11373,66 @@ enum ConfigSelfTest {
             guard waitForLogFixture({ probe.lines.last == "replacement event" }),
                   Array(probe.lines.suffix(2)) == ["truncated", "replacement event"] else {
                 return report(name, slug, false, "(replacement replayed history or lost its descriptor)")
+            }
+            return report(name, slug, true)
+        } catch {
+            return report(name, slug, false, "(\(error))")
+        }
+    }
+
+    private static func testLogWatcherStartupHistory() -> Bool {
+        let name = "AC-LM19", slug = "default-watcher-startup-history"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("watch.log")
+        let probe = WatcherProbe()
+        let watcher = LogWatcher(logPath: file.path)
+        defer {
+            watcher.stopWatching()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        func copyLine(_ path: String) -> String {
+            #"{"level":"info","msg":"Copied (new)","object":""# + path
+                + #"","time":"2026-12-02T12:00:00.000Z"}"#
+        }
+
+        func paths() -> [String] {
+            probe.records.compactMap { record in
+                guard let event = record.event, case .fileChange(let change) = event.type else { return nil }
+                return change.path
+            }
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let history = String(repeating: "x", count: LogFileReader.chunkSize) + "\n"
+                + (1...65).map { copyLine("old-\($0).txt") + "\n" }.joined()
+            let partial = Data(copyLine("café.txt").utf8)
+            let split = partial.firstIndex(of: 0xC3)! + 1
+            try (Data(history.utf8) + partial.prefix(split)).write(to: file)
+            watcher.delegate = probe
+            watcher.startWatching()
+            let expected = (16...65).map { "old-\($0).txt" }
+            guard waitForLogFixture({ paths() == expected }), probe.records.count == 50,
+                  probe.records.allSatisfy({ record in
+                      guard let event = record.event, case .fileChange(let change) = event.type else { return false }
+                      return change.operation == .copied && change.timestamp == event.timestamp
+                  }) else {
+                return report(name, slug, false, "(default watcher lost parsed bounded startup history)")
+            }
+
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.seekToEnd()
+            try writer.write(contentsOf: partial.dropFirst(split) + Data(("\n" + copyLine("after-launch.txt") + "\n").utf8))
+            watcher.readPendingLines()
+            guard waitForLogFixture({ paths() == expected + ["café.txt", "after-launch.txt"] }),
+                  probe.records.count == 52 else {
+                return report(name, slug, false, "(startup partial UTF-8, append ordering, or duplicate replay)")
+            }
+            watcher.readPendingLines()
+            guard probe.records.count == 52 else {
+                return report(name, slug, false, "(history replayed on a later drain)")
             }
             return report(name, slug, true)
         } catch {
