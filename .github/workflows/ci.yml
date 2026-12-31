@@ -413,16 +413,18 @@ jobs:
             git push origin "$TAG"
             echo "::notice::Created beta tag $TAG"
           else
-            # Stable: bump Info.plist, commit, tag, push both.
+            # Stable: use the current commit if an earlier run already pushed the bump.
             # Portable sed edit (Linux runner) — replaces the <string> on the
             # line after the CFBundleShortVersionString key.
             PLIST="SyncTray/Info.plist"
             sed -i "/<key>CFBundleShortVersionString<\/key>/{n;s|<string>.*</string>|<string>$VERSION</string>|;}" "$PLIST"
-            git add "$PLIST"
-            git commit -m "chore(release): bump version to $TAG"
+            if ! git diff --quiet -- "$PLIST"; then
+              git add "$PLIST"
+              git commit -m "chore(release): bump version to $TAG"
+            fi
             git tag -a "$TAG" -m "Release $TAG"
-            git push origin main
-            git push origin "$TAG"
+            # A rejected tag must not leave the version bump on main.
+            git push --atomic origin main "refs/tags/$TAG"
             echo "::notice::Created stable release $TAG"
           fi
 
