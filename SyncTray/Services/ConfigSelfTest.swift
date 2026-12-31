@@ -11469,6 +11469,8 @@ enum ConfigSelfTest {
             let writer = try FileHandle(forWritingTo: file)
             try writer.write(contentsOf: line)
             try writer.close()
+            // Exercise retry independently of the five-second idle poll; polling is checked below.
+            watcher.requestDrainForTest()
             guard waitForLogFixture({ probe.lines == ["recovered"] }),
                   requested.snapshot == 2, watcher.readOffset == UInt64(line.count) else {
                 return report(name, slug, false, "(retry failed to resume from unsuccessful read)")
