@@ -194,6 +194,7 @@ struct ProfileHeartbeatReports {
 @MainActor
 final class RecentChangesStore: ObservableObject {
     typealias Schedule = (DispatchTime, @escaping @MainActor () -> Void) -> DispatchWorkItem
+    static let capacity = 20
 
     @Published private(set) var snapshot: [FileChange] = []
     private var buffer: [FileChange] = []
@@ -226,7 +227,7 @@ final class RecentChangesStore: ObservableObject {
     }
 
     func accept(_ change: FileChange) {
-        if buffer.count == 6 {
+        if buffer.count == Self.capacity {
             buffer.removeLast()
         }
         buffer.insert(change, at: 0)
@@ -1077,9 +1078,9 @@ final class SyncManager: ObservableObject {
         clock = start + .milliseconds(600)
         change("nested/file-6", for: main)
         guard publicationCount == 3, scheduled.count == 1,
-              latestSnapshot.dropLast().map(\.path) == (2...6).reversed().map({ "nested/file-\($0)" }),
-              latestSnapshot.last?.id == repeated.id else {
-            return "late isolated change did not publish immediately and evict only the oldest event"
+              latestSnapshot.dropLast(2).map(\.path) == (2...6).reversed().map({ "nested/file-\($0)" }),
+              latestSnapshot.suffix(2).map(\.id) == [repeated.id, first.id] else {
+            return "late isolated change did not publish immediately or evicted history before capacity"
         }
 
         clock = start + .milliseconds(610)
@@ -1114,7 +1115,22 @@ final class SyncManager: ObservableObject {
         guard publicationCount == 5 else { return "identical reopen republished the snapshot" }
         recent.setPresented(false)
 
-        for index in 11..<100_000 {
+        for index in 11...19 {
+            change("nested/file-\(index)", for: main)
+        }
+        guard recent.bufferedChanges.count == 20,
+              recent.bufferedChanges.suffix(2).map(\.id) == [repeated.id, first.id] else {
+            return "twenty accepted changes did not retain both oldest events"
+        }
+        change("nested/file-20", for: main)
+        guard recent.bufferedChanges.count == 20,
+              recent.bufferedChanges.first?.path == "nested/file-20",
+              recent.bufferedChanges.last?.id == repeated.id,
+              !recent.bufferedChanges.contains(where: { $0.id == first.id }) else {
+            return "twenty-first change did not evict only the oldest event"
+        }
+
+        for index in 21..<100_000 {
             change("nested/file-\(index)", for: main)
         }
         let beforeLastChange = Date()
@@ -1123,8 +1139,8 @@ final class SyncManager: ObservableObject {
         let largeBatch = pending(main)
         guard manager.currentSyncChangeCounts[main.id] == 100_000, largeBatch.count == 100_000,
               largeBatch.samples == ["nested/file-1", "nested/file-2", "nested/file-3"],
-              publicationCount == 5, scheduled.count == 3, largestSnapshot == 6,
-              recent.bufferedChanges.map(\.path) == (99_995...100_000).reversed().map({ "nested/file-\($0)" }),
+              publicationCount == 5, scheduled.count == 3, largestSnapshot == 11,
+              recent.bufferedChanges.map(\.path) == (99_981...100_000).reversed().map({ "nested/file-\($0)" }),
               let latestDeadline = largeBatch.fireDate, latestDeadline > firstDeadline,
               latestDeadline.timeIntervalSince(beforeLastChange) >= 2, notices.isEmpty,
               manager.currentSyncChangeCounts[other.id] == 1, pending(other).count == 1,
@@ -1134,8 +1150,9 @@ final class SyncManager: ObservableObject {
 
         recent.setPresented(true)
         guard publicationCount == 6, latestSnapshot == recent.bufferedChanges,
+              latestSnapshot.count == 20,
               latestSnapshot.first?.path == "nested/file-100000" else {
-            return "final reopen did not deliver the newest six changes"
+            return "final reopen did not deliver the newest twenty changes"
         }
         recent.setPresented(false)
 

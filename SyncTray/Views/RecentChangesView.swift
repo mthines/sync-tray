@@ -17,34 +17,38 @@ struct RecentChangesView: View {
             if changes.isEmpty {
                 emptyState
             } else {
-                VStack(spacing: 2) {
-                    ForEach(0..<6) { position in
-                        if position < changes.count {
-                            let change = changes[position]
-                            Button {
-                                openFileInFinder(change)
-                            } label: {
-                                FileChangeRow(change: change, isHovered: hoveredPosition == position)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Click to reveal in Finder")
-                            .onHover { hovering in
-                                if hovering {
-                                    hoveredPosition = position
-                                } else if hoveredPosition == position {
-                                    hoveredPosition = nil
+                ScrollView {
+                    VStack(spacing: 2) {
+                        // Reuse a bounded set of positions as new events replace old ones.
+                        ForEach(0..<RecentChangesStore.capacity, id: \.self) { position in
+                            if position < changes.count {
+                                let change = changes[position]
+                                Button {
+                                    openFileInFinder(change)
+                                } label: {
+                                    FileChangeRow(change: change, isHovered: hoveredPosition == position)
+                                        .contentShape(Rectangle())
                                 }
-                            }
-                            .onDisappear {
-                                if hoveredPosition == position {
-                                    hoveredPosition = nil
+                                .buttonStyle(.plain)
+                                .help("Click to reveal in Finder")
+                                .onHover { hovering in
+                                    if hovering {
+                                        hoveredPosition = position
+                                    } else if hoveredPosition == position {
+                                        hoveredPosition = nil
+                                    }
+                                }
+                                .onDisappear {
+                                    if hoveredPosition == position {
+                                        hoveredPosition = nil
+                                    }
                                 }
                             }
                         }
                     }
+                    .padding(.horizontal, 8)
                 }
-                .padding(.horizontal, 8)
+                .frame(height: min(CGFloat(changes.count) * 36, 216))
             }
         }
         .background {
