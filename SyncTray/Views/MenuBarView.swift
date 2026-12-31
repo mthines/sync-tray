@@ -23,7 +23,7 @@ struct MenuBarView: View {
             Divider()
                 .padding(.horizontal, 8)
 
-            RecentChangesView()
+            RecentChangesView(store: syncManager.recentChanges, openFileInFinder: syncManager.openFileInFinder)
                 .padding(.vertical, 8)
 
             Divider()

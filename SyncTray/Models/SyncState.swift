@@ -410,7 +410,7 @@ enum MountMode: String, Equatable, CaseIterable {
 }
 
 /// Which transport is currently active for a profile's sync
-enum ActiveTransport: Equatable {
+enum ActiveTransport: Equatable, Sendable {
     case primary
     case fallback(remoteName: String)
     case unknown
@@ -442,14 +442,14 @@ enum ActiveTransport: Equatable {
     }
 }
 
-struct FileChange: Identifiable, Equatable {
+struct FileChange: Identifiable, Equatable, Sendable {
     let id = UUID()
     let timestamp: Date
     let path: String
     let operation: Operation
     var profileName: String = ""
 
-    enum Operation: String {
+    enum Operation: String, Sendable {
         case copied = "Copied"
         case deleted = "Deleted"
         case updated = "Updated"

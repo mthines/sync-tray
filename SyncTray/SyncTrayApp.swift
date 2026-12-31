@@ -33,7 +33,7 @@ struct SyncTrayApp: App {
         // any other init work so the self-test never touches real user data.
         // ConfigSelfTest is #if DEBUG only (no XCTest target; see CLAUDE.md).
         #if DEBUG
-        if CommandLine.arguments.contains("--self-test") {
+        if SyncTraySettings.isRunningSelfTest {
             let exitCode = ConfigSelfTest.run()
             exit(exitCode)
         }

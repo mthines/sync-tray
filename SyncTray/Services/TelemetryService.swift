@@ -2084,12 +2084,15 @@ final class TelemetryService {
     /// episode (see `RecoveryEpisode`): the first event emits immediately, the rest are
     /// folded into one summary emitted once the episode goes quiet.
     ///
+    /// - Parameter reason: `file_replaced`, `missed_bytes`, `polling_error`,
+    ///   `read_error` (a failed read), `abort_deferred` (bounded abort drain handed
+    ///   back to the watcher), or `record_dropped` (oversized or invalid UTF-8).
     /// - Parameter missedBytes: Bytes the watcher had to catch up on, for the
     ///   `missed_bytes` reason. Carried so the summary can answer *how far behind*
     ///   the watcher fell, which is the number that distinguishes a benign catch-up
     ///   from a watcher that cannot keep up with its writer.
     func recordLogWatcherRecovery(
-        reason: String,     // "file_replaced", "missed_bytes", "polling_error"
+        reason: String,
         profileName: String,
         missedBytes: UInt64 = 0
     ) {
@@ -2626,7 +2629,7 @@ final class TelemetryService {
             ResourceAttributes.osType.rawValue: .string("darwin"),
             ResourceAttributes.osVersion.rawValue: .string(osVersion),
         ]
-        if includeInstallIdentity {
+        if includeInstallIdentity && !SyncTraySettings.isRunningSelfTest {
             attrs["service.instance.id"] = .string(SyncTraySettings.installationId)
             attrs["enduser.id"] = .string(SyncTraySettings.anonymousUserId)
         }
@@ -3773,8 +3776,14 @@ extension TelemetryService {
     /// The exporter's auth headers (`OTEL_EXPORTER_OTLP_HEADERS` or `DASH0_AUTH_TOKEN`).
     static var diagnosticExportHeaders: [(String, String)] { authHeaders }
 
-    /// Whether this build can upload at all — the same condition `setupOTel` uses.
-    static var isDiagnosticExportConfigured: Bool { !authHeaders.isEmpty }
+    /// Whether a user-initiated diagnostic upload is available.
+    static var isDiagnosticExportConfigured: Bool { !SyncTraySettings.isRunningSelfTest && !authHeaders.isEmpty }
+
+    #if DEBUG
+    var hasConfiguredProviders: Bool {
+        meterProvider != nil || tracerProvider != nil || loggerProvider != nil
+    }
+    #endif
 
     /// The resource attributes every telemetry signal carries (`service.name`,
     /// `service.version`, `host.arch`, `deployment.environment.name`, …), as strings — plus
@@ -3965,4 +3974,3 @@ enum RemoteBackendType {
         return (bucket(primaryRaw), bucket(fallbackRaw))
     }
 }
-
