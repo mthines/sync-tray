@@ -1,6 +1,6 @@
 cask "synctray" do
-  version "0.139.0"
-  sha256 "fd8464394a2b112f9d15bf9cf69731d8bddf6ca2145de246ffa31a2600e08f43"
+  version "0.140.0"
+  sha256 "bc68b6b9db6629a6ea189576de957cce7019e416bc08a901c3f605e382f1427a"
 
   url "https://github.com/mthines/sync-tray/releases/download/v#{version}/SyncTray-v#{version}-macOS.zip"
   name "SyncTray"
